@@ -1,7 +1,7 @@
 import { Router, Request, Response } from "express";
 import crypto from "crypto";
 import { query } from "../db/postgres";
-import { getDb, saveDb } from "../db";
+import { getDb, upsertAuditLogInDb, upsertNotificationInDb } from "../db";
 import { SavedPaymentCard } from "../types";
 import { requireAuth } from "../middleware/auth";
 
@@ -223,19 +223,20 @@ export async function chargeSavedCardForAd(params: {
 
     try {
       const db = await getDb();
-      if (!db.notifications[userId]) db.notifications[userId] = [];
-      db.notifications[userId].unshift({
+      const adNotif = {
         id: `n_ad_${Date.now()}`,
         userId,
-        type: "system",
+        type: "system" as const,
         title: result.ok ? "Ad Auto-Charge Receipt 💳" : "Ad Billing Attention Needed ⚠️",
         message: result.ok
           ? `Charged ${currency === "NGN" ? "₦" : "$"}${roundedAmount.toFixed(currency === "NGN" ? 0 : 2)} to card •••• ${card.last4} for "${adTitle || "Promoted Campaign"}".`
           : `Auto-charge failed on card •••• ${card.last4} for "${adTitle || "Promoted Campaign"}". Campaign paused until card is updated.`,
         timestamp: "Just now",
         read: false,
-      });
-      await saveDb(db);
+      };
+      if (!db.notifications[userId]) db.notifications[userId] = [];
+      db.notifications[userId].unshift(adNotif);
+      await upsertNotificationInDb(adNotif);
     } catch {}
 
     if (!result.ok) {
@@ -531,15 +532,19 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
         }
         db.notifications[newNotif.userId].unshift(newNotif);
 
-        db.auditLogs.unshift({
+        const paymentAuditLog = {
           id: `audit_${Date.now()}`,
           adminName: "Paystack Gateway",
           action: "PAYMENT_SUCCESS",
           details: `Ref ${reference} | ${customerEmail} | ${data.data.currency} ${data.data.amount / 100}`,
           timestamp: new Date().toISOString(),
-        });
+        };
+        db.auditLogs.unshift(paymentAuditLog);
 
-        saveDb(db).catch((e) => console.warn("SaveDb payment record error:", e));
+        Promise.all([
+          upsertNotificationInDb(newNotif),
+          upsertAuditLogInDb(paymentAuditLog),
+        ]).catch((e) => console.warn("Targeted payment DB record error:", e));
       } catch (dbErr) {
         console.warn("Could not save payment to DB:", dbErr);
       }

@@ -98,9 +98,30 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("join_thread", (threadId: string) => {
-    if (threadId && socket.data.userId) {
+  socket.on("join_thread", async (threadId: string) => {
+    const userId = socket.data.userId ? String(socket.data.userId) : "";
+    if (!threadId || !userId) return;
+    if (socket.data.isAdmin) {
       socket.join(`thread_${threadId}`);
+      return;
+    }
+    try {
+      const db = await getDb();
+      const msgs = db.messages?.[threadId] || [];
+      const meta = db.threadMeta?.[threadId];
+      const hasParticipants = msgs.length > 0 || Boolean(meta?.recipientId);
+      const isParticipant =
+        threadId.includes(userId) ||
+        meta?.recipientId === userId ||
+        msgs.some((m) => m.senderId === userId || m.recipientId === userId);
+
+      if (!hasParticipants || isParticipant) {
+        socket.join(`thread_${threadId}`);
+      } else {
+        socket.emit("thread_error", { error: "Not authorized to join this conversation." });
+      }
+    } catch {
+      // Do not join private rooms when participant verification fails
     }
   });
 

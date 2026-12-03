@@ -26,15 +26,12 @@ export async function runMigrations() {
     )
   `);
 
-  // Ensure new columns exist safely
+  // Ensure user columns exist safely
   await query(`
     ALTER TABLE users ADD COLUMN IF NOT EXISTS push_token TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_type TEXT DEFAULT 'handler';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_name TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS specialization TEXT;
-    ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_id TEXT;
-    ALTER TABLE events ADD COLUMN IF NOT EXISTS organizer_id TEXT;
-    ALTER TABLE events ADD COLUMN IF NOT EXISTS pet_type TEXT DEFAULT 'all';
   `);
 
   // Animal profiles table
@@ -370,6 +367,9 @@ export async function runMigrations() {
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS suspension_reason TEXT;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS suspended_at TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS business_name TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_id TEXT;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS organizer_id TEXT;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS pet_type TEXT DEFAULT 'all';
     ALTER TABLE events ADD COLUMN IF NOT EXISTS is_paid BOOLEAN DEFAULT false;
     ALTER TABLE events ADD COLUMN IF NOT EXISTS ticket_price TEXT DEFAULT 'Free';
     ALTER TABLE events ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT '$';

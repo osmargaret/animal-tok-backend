@@ -1,6 +1,20 @@
 import { Router, Request, Response } from "express";
 import bcrypt from "bcryptjs";
-import { deleteRowFromDb, ensureReady, getDb, saveDb } from "../db";
+import {
+  deleteRowFromDb,
+  ensureReady,
+  getDb,
+  upsertAdInDb,
+  upsertAnimalInDb,
+  upsertAuditLogInDb,
+  upsertEventInDb,
+  upsertPostInDb,
+  upsertProductInDb,
+  upsertReportInDb,
+  upsertServiceInDb,
+  upsertSoundInDb,
+  upsertUserInDb,
+} from "../db";
 import { query } from "../db/postgres";
 import { AuditLog } from "../types";
 import { requireAdmin, signAdminToken } from "../middleware/auth";
@@ -112,7 +126,7 @@ async function addAuditLog(adminName: string, action: string, details: string) {
     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   };
   db.auditLogs.unshift(log);
-  await saveDb(db);
+  await upsertAuditLogInDb(log);
 }
 
 // In-memory / DB state for team members & admin settings
@@ -273,7 +287,7 @@ adminRouter.post("/animals/:id/verify", async (req: Request, res: Response) => {
     if (!animal) return res.status(404).json({ error: "Animal not found" });
 
     animal.isVerified = !animal.isVerified;
-    await saveDb(db);
+    await upsertAnimalInDb(animal);
 
     await addAuditLog("System Admin", animal.isVerified ? "Verified Pet Profile" : "Revoked Verification", `Profile @${animal.username}`);
 
@@ -317,7 +331,7 @@ adminRouter.post("/posts/:id/suspend", async (req: Request, res: Response) => {
     post.suspensionReason = newSuspendedState ? (reason || "Violation of Community Guidelines") : undefined;
     post.suspendedAt = newSuspendedState ? new Date().toISOString() : undefined;
 
-    await saveDb(db);
+    await upsertPostInDb(post);
 
     await addAuditLog(
       "System Admin",
@@ -341,7 +355,7 @@ adminRouter.post("/users/:id/status", async (req: Request, res: Response) => {
     if (!user) return res.status(404).json({ error: "User not found" });
 
     user.status = status || "active";
-    await saveDb(db);
+    await upsertUserInDb(user);
 
     await addAuditLog("System Admin", `Updated User Status to ${status.toUpperCase()}`, `User ${user.name} (@${user.username})`);
 
@@ -361,7 +375,7 @@ adminRouter.post("/users/:id/subscription", async (req: Request, res: Response) 
     if (!user) return res.status(404).json({ error: "User not found" });
 
     user.subscriptionPlan = subscriptionPlan || "free";
-    await saveDb(db);
+    await upsertUserInDb(user);
 
     await addAuditLog("System Admin", `Changed Subscription Plan`, `User ${user.name} upgraded/changed to ${subscriptionPlan}`);
 
@@ -382,7 +396,7 @@ adminRouter.post("/reports/:id/action", async (req: Request, res: Response) => {
     const report = db.reports[id];
     report.status = action || "resolved";
 
-    await saveDb(db);
+    await upsertReportInDb(report);
     await addAuditLog("System Admin", `Report Action: ${action}`, `Target: ${report.targetTitle}`);
 
     res.json({ success: true, report });
@@ -403,14 +417,14 @@ adminRouter.post("/marketplace/:type/:id/approval", async (req: Request, res: Re
       const prod = db.products[id];
       if (!prod) return res.status(404).json({ error: "Product not found" });
       prod.approvalStatus = status;
-      await saveDb(db);
+      await upsertProductInDb(prod);
       await addAuditLog("System Admin", `Product ${status.toUpperCase()}`, `${prod.title}`);
       return res.json({ success: true, item: prod });
     } else if (type === "service") {
       const serv = db.services[id];
       if (!serv) return res.status(404).json({ error: "Service not found" });
       serv.approvalStatus = status;
-      await saveDb(db);
+      await upsertServiceInDb(serv);
       await addAuditLog("System Admin", `Service ${status.toUpperCase()}`, `${serv.title}`);
       return res.json({ success: true, item: serv });
     }
@@ -466,7 +480,7 @@ adminRouter.post("/products", async (req: Request, res: Response) => {
     };
 
     db.products[productId] = newProduct as any;
-    await saveDb(db);
+    await upsertProductInDb(newProduct as any);
 
     await addAuditLog("System Admin", "Added Marketplace Product", `"${newProduct.title}" (${newProduct.price})`);
     res.status(201).json({ success: true, product: newProduct });
@@ -519,7 +533,7 @@ adminRouter.post("/services", async (req: Request, res: Response) => {
     };
 
     db.services[serviceId] = newService as any;
-    await saveDb(db);
+    await upsertServiceInDb(newService as any);
 
     await addAuditLog("System Admin", "Added Pet Care Service", `"${newService.title}" by ${newService.providerName}`);
     res.status(201).json({ success: true, service: newService });
@@ -563,7 +577,7 @@ adminRouter.post("/events", async (req: Request, res: Response) => {
     };
 
     db.events[eventId] = newEvent as any;
-    await saveDb(db);
+    await upsertEventInDb(newEvent as any);
 
     await addAuditLog("System Admin", "Created Pet Event", `"${newEvent.title}" (${newEvent.date})`);
     res.status(201).json({ success: true, event: newEvent });
@@ -587,7 +601,7 @@ adminRouter.put("/events/:id", async (req: Request, res: Response) => {
       }
     }
 
-    await saveDb(db);
+    await upsertEventInDb(ev);
     await addAuditLog("System Admin", "Updated Event", `Modified "${ev.title}"`);
     res.json({ success: true, event: ev });
   } catch (err) {
@@ -626,7 +640,15 @@ adminRouter.get("/ads", async (req: Request, res: Response) => {
   }
 });
 
-// Create new Ad Campaign (Companies, Vets, Hospitals, Brands)
+function normalizeAdminPlacements(input: any): ("feed" | "explore")[] {
+  if (Array.isArray(input)) {
+    const clean = input.filter((p) => p === "feed" || p === "explore") as ("feed" | "explore")[];
+    if (clean.length > 0) return Array.from(new Set(clean));
+  }
+  return ["feed", "explore"];
+}
+
+// Create new Ad Campaign (Companies, Vets, Hospitals, Brands, or Custom Product/Service Creative)
 adminRouter.post("/ads", async (req: Request, res: Response) => {
   try {
     const {
@@ -640,41 +662,56 @@ adminRouter.post("/ads", async (req: Request, res: Response) => {
       sponsorBadge,
       ctaText,
       ctaUrl,
+      ctaPrice,
       targetType,
       targetId,
+      placements,
     } = req.body;
 
     if (!title || !advertiserName || !mediaUrl) {
       return res.status(400).json({ error: "Title, advertiserName, and mediaUrl are required." });
     }
 
+    const validTargets = ["external", "post", "product", "event", "service", "sound"];
+    const resolvedTargetType = validTargets.includes(targetType) ? targetType : "external";
+
     const db = await getDb();
     if (!db.ads) db.ads = {};
 
     const newAd = {
       id: `ad_${Date.now()}`,
-      title: title.trim(),
-      advertiserName: advertiserName.trim(),
+      title: String(title).trim(),
+      advertiserName: String(advertiserName).trim(),
       advertiserAvatar: advertiserAvatar || "https://images.unsplash.com/photo-1628009368231-7bb7cfcb0def?w=150&auto=format&fit=crop&q=80",
-      adType: adType || "video",
-      mediaUrl: mediaUrl.trim(),
-      caption: caption || "",
+      adType: (adType === "image" || adType === "audio" ? adType : "video") as "video" | "image" | "audio",
+      mediaUrl: String(mediaUrl).trim(),
+      caption: caption ? String(caption) : "",
       category: category || "Vet Care",
       sponsorBadge: sponsorBadge || "Sponsored",
       ctaText: ctaText || "Learn More",
       ctaUrl: ctaUrl || "https://animandler.app",
+      ctaPrice: ctaPrice ? String(ctaPrice) : undefined,
       status: "active" as const,
-      targetType: (targetType || "external") as any,
-      targetId: targetId || undefined,
+      targetType: resolvedTargetType as any,
+      targetId: targetId ? String(targetId) : undefined,
+      placements: normalizeAdminPlacements(placements),
+      billingModel: "impression" as const,
+      unitRate: 0,
+      budgetCap: 0,
+      spentAmount: 0,
+      pendingCharge: 0,
+      totalBilled: 0,
+      chargeThreshold: 0,
       impressions: 0,
+      views: 0,
       clicks: 0,
       createdAt: new Date().toISOString()
     };
 
     db.ads[newAd.id] = newAd;
-    await saveDb(db);
+    await upsertAdInDb(newAd);
 
-    await addAuditLog("System Admin", `Created ${newAd.adType.toUpperCase()} Ad Campaign`, `"${newAd.title}" for ${newAd.advertiserName}`);
+    await addAuditLog(req.auth?.email || "System Admin", `Created ${newAd.adType.toUpperCase()} Ad Campaign`, `"${newAd.title}" for ${newAd.advertiserName}`);
 
     res.status(201).json({ success: true, ad: newAd });
   } catch (err) {
@@ -682,12 +719,15 @@ adminRouter.post("/ads", async (req: Request, res: Response) => {
   }
 });
 
-// Quick-Promote an in-app Post, Event, or Service into an Ad
+// Quick-Promote an in-app Product, Service, Event, or Post into an Ad
 adminRouter.post("/ads/promote", async (req: Request, res: Response) => {
   try {
-    const { targetType, targetId, customCtaText, sponsorBadge } = req.body;
+    const { targetType, targetId, customCtaText, sponsorBadge, placements } = req.body;
     if (!targetType || !targetId) {
       return res.status(400).json({ error: "targetType and targetId are required." });
+    }
+    if (!["product", "service", "event", "post"].includes(targetType)) {
+      return res.status(400).json({ error: "targetType must be product, service, event, or post." });
     }
 
     const db = await getDb();
@@ -701,40 +741,58 @@ adminRouter.post("/ads/promote", async (req: Request, res: Response) => {
     let caption = "";
     let category = "Promoted";
     let ctaText = customCtaText || "View on Animandler";
-    let ctaUrl = `https://animandler.app/${targetType}/${targetId}`;
+    const ctaUrl = `https://animandler.app/${targetType}/${targetId}`;
+    let ctaPrice: string | undefined;
 
     if (targetType === "post") {
       const post = db.posts[targetId];
       if (!post) return res.status(404).json({ error: "Post not found" });
-      title = `Promoted Video: ${post.animalName}`;
+      title = `Promoted: ${post.animalName}`;
       advertiserName = post.animalName || post.animalUsername;
       advertiserAvatar = post.animalAvatar;
       adType = post.videoUrl ? "video" : "image";
-      mediaUrl = post.videoUrl || post.imageUrl || "";
+      mediaUrl = post.videoUrl || post.imageUrl || post.animalAvatar || "";
       caption = post.caption;
       category = "Pet Video";
-      ctaText = customCtaText || "Follow Pet 🐾";
+      ctaText = customCtaText || "View Post 🐾";
+    } else if (targetType === "product") {
+      const prod = db.products[targetId];
+      if (!prod) return res.status(404).json({ error: "Product not found" });
+      const currencySymbol = prod.currency || "$";
+      title = prod.title;
+      advertiserName = prod.sellerName || "Animandler Shop";
+      advertiserAvatar = prod.sellerAvatar || prod.image || "https://images.unsplash.com/photo-1545249390-6bdfa286032f?w=150&auto=format&fit=crop&q=80";
+      adType = "image";
+      mediaUrl = prod.image || advertiserAvatar;
+      caption = prod.description || `${prod.category || "Pet Essential"} — ${currencySymbol}${prod.price}`;
+      category = prod.category || "Pet Product";
+      ctaPrice = `${currencySymbol}${prod.price}`;
+      ctaText = customCtaText || `Shop Now (${currencySymbol}${prod.price}) 🛍️`;
     } else if (targetType === "service") {
       const serv = db.services[targetId];
       if (!serv) return res.status(404).json({ error: "Service not found" });
       title = serv.title;
       advertiserName = serv.providerName;
-      advertiserAvatar = serv.providerAvatar;
+      advertiserAvatar = serv.providerAvatar || serv.image || "https://images.unsplash.com/photo-1516734212186-a967f81ad0d7?w=150&fit=crop";
       adType = "image";
-      mediaUrl = serv.image;
+      mediaUrl = serv.image || advertiserAvatar;
       caption = serv.description;
       category = serv.category || "Pet Service";
+      ctaPrice = serv.price;
       ctaText = customCtaText || `Book Service (${serv.price}) 🩺`;
     } else if (targetType === "event") {
       const ev = db.events[targetId];
       if (!ev) return res.status(404).json({ error: "Event not found" });
       title = ev.title;
       advertiserName = ev.organizerName;
-      advertiserAvatar = ev.image;
+      advertiserAvatar = ev.image || "https://images.unsplash.com/photo-1548767797-d8c844163c4c?w=150&fit=crop";
       adType = "image";
-      mediaUrl = ev.image;
+      mediaUrl = ev.image || advertiserAvatar;
       caption = `${ev.date} @ ${ev.location} - ${ev.description}`;
       category = ev.category || "Pet Event";
+      ctaPrice = ev.ticketPrice !== undefined && ev.ticketPrice !== null && String(ev.ticketPrice).trim()
+        ? (typeof ev.ticketPrice === "number" ? `${ev.currency || "$"}${ev.ticketPrice}` : String(ev.ticketPrice).trim())
+        : "Free";
       ctaText = customCtaText || "Join Event 📅";
     }
 
@@ -750,18 +808,28 @@ adminRouter.post("/ads/promote", async (req: Request, res: Response) => {
       sponsorBadge: sponsorBadge || "Promoted",
       ctaText,
       ctaUrl,
+      ctaPrice,
       status: "active" as const,
       targetType: targetType as any,
-      targetId,
+      targetId: String(targetId),
+      placements: normalizeAdminPlacements(placements),
+      billingModel: "impression" as const,
+      unitRate: 0,
+      budgetCap: 0,
+      spentAmount: 0,
+      pendingCharge: 0,
+      totalBilled: 0,
+      chargeThreshold: 0,
       impressions: 0,
+      views: 0,
       clicks: 0,
       createdAt: new Date().toISOString()
     };
 
     db.ads[newAd.id] = newAd;
-    await saveDb(db);
+    await upsertAdInDb(newAd);
 
-    await addAuditLog("System Admin", `Promoted ${targetType.toUpperCase()}`, `Boosted "${title}" to feed ads`);
+    await addAuditLog(req.auth?.email || "System Admin", `Promoted ${targetType.toUpperCase()}`, `Boosted "${title}" to app placements`);
 
     res.status(201).json({ success: true, ad: newAd });
   } catch (err) {
@@ -777,15 +845,18 @@ adminRouter.put("/ads/:id", async (req: Request, res: Response) => {
     if (!db.ads || !db.ads[id]) return res.status(404).json({ error: "Ad not found" });
 
     const ad = db.ads[id];
-    const allowed = ["title", "advertiserName", "advertiserAvatar", "adType", "mediaUrl", "caption", "category", "sponsorBadge", "ctaText", "ctaUrl", "status"];
+    const allowed = ["title", "advertiserName", "advertiserAvatar", "adType", "mediaUrl", "caption", "category", "sponsorBadge", "ctaText", "ctaUrl", "ctaPrice", "targetType", "targetId", "status"];
     for (const key of allowed) {
       if (req.body[key] !== undefined) {
         (ad as any)[key] = req.body[key];
       }
     }
+    if (req.body.placements !== undefined) {
+      ad.placements = normalizeAdminPlacements(req.body.placements);
+    }
 
-    await saveDb(db);
-    await addAuditLog("System Admin", `Updated Ad`, `Modified ad "${ad.title}"`);
+    await upsertAdInDb(ad);
+    await addAuditLog(req.auth?.email || "System Admin", `Updated Ad`, `Modified ad "${ad.title}"`);
     res.json({ success: true, ad });
   } catch (err) {
     res.status(500).json({ error: "Failed to update ad" });
@@ -851,7 +922,7 @@ adminRouter.post("/sounds", async (req: Request, res: Response) => {
     };
 
     db.sounds[newSound.id] = newSound as any;
-    await saveDb(db);
+    await upsertSoundInDb(newSound as any);
 
     await addAuditLog("System Admin", `Added Promoted Song`, `"${newSound.title}" by ${newSound.artist}`);
 

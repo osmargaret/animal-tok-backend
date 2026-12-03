@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import { getDb, upsertEventInDb } from "../db";
 import { EventItem } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
 import { requireAuth } from "../middleware/auth";
@@ -91,7 +91,7 @@ eventsRouter.post("/", requireAuth, async (req: Request, res: Response): Promise
     };
 
     db.events[eventId] = newEvent;
-    await saveDb(db);
+    await upsertEventInDb(newEvent);
 
     return res.status(201).json(newEvent);
   } catch (err: any) {
@@ -116,7 +116,7 @@ eventsRouter.post("/:id/rsvp", requireAuth, async (req: Request, res: Response) 
       event.attendeesCount = Math.max(0, event.attendeesCount - 1);
     }
 
-    await saveDb(db);
+    await upsertEventInDb(event);
 
     res.json({ isAttending: event.isAttending, attendeesCount: event.attendeesCount });
   } catch (err) {
@@ -141,7 +141,7 @@ eventsRouter.post("/:id/cancel", requireAuth, async (req: Request, res: Response
 
     event.status = "cancelled";
 
-    await saveDb(db);
+    await upsertEventInDb(event);
 
     return res.json({
       success: true,
@@ -170,7 +170,7 @@ eventsRouter.post("/:id/complete", requireAuth, async (req: Request, res: Respon
 
     event.status = "completed";
 
-    await saveDb(db);
+    await upsertEventInDb(event);
 
     return res.json({
       success: true,

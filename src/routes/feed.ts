@@ -1,7 +1,14 @@
 import { Router, Request, Response } from "express";
 import path from "path";
 import fs from "fs";
-import { deleteRowFromDb, getDb, saveDb } from "../db";
+import {
+  deleteRowFromDb,
+  getDb,
+  incrementPostShareInDb,
+  setPostLikeInDb,
+  upsertCommentInDb,
+  upsertPostInDb,
+} from "../db";
 import { Server } from "socket.io";
 import { Post, PostComment } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
@@ -66,7 +73,11 @@ export function createFeedRouter(io: Server) {
           if (Array.isArray(a.placements) && !a.placements.includes("feed")) return false;
           return true;
         })
-        .sort((a, b) => Number(b.unitRate || 0) - Number(a.unitRate || 0));
+        .sort((a, b) => {
+          const rateDiff = Number(b.unitRate || 0) - Number(a.unitRate || 0);
+          if (rateDiff !== 0) return rateDiff;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        });
       const feedWithAds: any[] = [];
       let adIndex = (page - 1) * 2;
 
@@ -224,14 +235,12 @@ export function createFeedRouter(io: Server) {
       };
 
       db.posts[postId] = newPost;
+      await upsertPostInDb(newPost);
 
       // Realtime broadcast instantly
       io.emit("post_created", newPost);
 
       res.status(201).json(newPost);
-
-      // Persist to Neon PostgreSQL asynchronously in background
-      saveDb(db).catch((e) => console.error("Async saveDb error on post_created:", e));
     } catch (err) {
       res.status(500).json({ error: "Failed to create post" });
     }
@@ -278,14 +287,13 @@ export function createFeedRouter(io: Server) {
         isLiked = true;
       }
 
+      await setPostLikeInDb(userId || 'guest', postId, isLiked, post.likesCount);
+
       // Realtime broadcast instantly
       io.emit("post_stats_updated", { postId: rawId, likes: post.likesCount, isLiked });
       io.emit("post_stats_updated", { postId, likes: post.likesCount, isLiked });
 
       res.json({ isLiked, likesCount: post.likesCount });
-
-      // Persist to DB in background
-      saveDb(db).catch((e) => console.error("Async saveDb error on like:", e));
     } catch (err) {
       res.status(500).json({ error: "Failed to process like" });
     }
@@ -338,15 +346,13 @@ export function createFeedRouter(io: Server) {
         db.comments[rawId].push(newComment);
       }
       post.commentsCount += 1;
+      await upsertCommentInDb(newComment, post.commentsCount);
 
       // Realtime broadcast instantly to both rawId and canonical key
       io.emit("new_comment", { postId: rawId, comment: newComment, totalComments: post.commentsCount });
       io.emit("new_comment", { postId, comment: newComment, totalComments: post.commentsCount });
 
       res.json({ success: true, comment: newComment, totalComments: post.commentsCount });
-
-      // Persist in background
-      saveDb(db).catch((e) => console.error("Async saveDb error on comment:", e));
     } catch (err) {
       res.status(500).json({ error: "Failed to add comment" });
     }
@@ -363,9 +369,9 @@ export function createFeedRouter(io: Server) {
 
       if (post) {
         post.sharesCount += 1;
+        await incrementPostShareInDb(postId, post.sharesCount);
         io.emit("post_shared", { postId: rawId, shares: post.sharesCount });
         io.emit("post_shared", { postId, shares: post.sharesCount });
-        saveDb(db).catch((e) => console.error("Async saveDb error on share:", e));
         res.json({ success: true, sharesCount: post.sharesCount });
       } else {
         res.json({ success: true, sharesCount: 1 });

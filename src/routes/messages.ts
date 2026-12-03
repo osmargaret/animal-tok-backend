@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb, upsertMessageInDb } from "../db";
+import { getDb, upsertMessageInDb, upsertNotificationInDb } from "../db";
 import { Server } from "socket.io";
 import { MessageItem, NotificationItem } from "../types";
 import { sendExpoPushNotification } from "../lib/pushNotifications";
@@ -308,11 +308,11 @@ export function createMessagesRouter(io: Server) {
 
       res.status(201).json(newMessage);
 
-      // Persist message & metadata to PostgreSQL
+      // Persist message, metadata, and recipient notification to PostgreSQL
       upsertMessageInDb(newMessage, db.threadMeta?.[threadId])
         .then(() => {
           if (notif) {
-            return saveDb(db);
+            return upsertNotificationInDb(notif);
           }
         })
         .catch((e) => console.error("Async DB error on message:", e));

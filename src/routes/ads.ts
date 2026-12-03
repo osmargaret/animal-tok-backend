@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import crypto from "crypto";
-import { deleteRowFromDb, getDb, saveDb, upsertAdMetricsInDb } from "../db";
+import rateLimit from "express-rate-limit";
+import { deleteRowFromDb, getDb, upsertAdInDb, upsertAdMetricsInDb, upsertNotificationInDb } from "../db";
 import { query } from "../db/postgres";
 import { AdCampaign } from "../types";
 import { chargeSavedCardForAd, getCardForBilling, resolveCountryBilling } from "./payments";
@@ -65,15 +66,23 @@ export const AD_PRICING_BY_CURRENCY = {
   },
 };
 
-// Dedupe ad metering per viewer within 10 minutes + prevent concurrent threshold charges
+// Dedupe ad metering per authenticated user (or strict IP+UA digest) + prevent concurrent threshold charges
 const recentEngagements = new Map<string, number>();
 const DEDUPE_MS = 10 * 60 * 1000;
 const chargingAds = new Set<string>();
 
+const adMeterLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many ad engagement events. Please try again later." },
+});
+
 function resolveViewerKey(req: Request): string {
-  const authedOrParam = req.auth?.userId || req.body?.viewerId;
-  if (authedOrParam && String(authedOrParam).trim()) {
-    return `u:${String(authedOrParam).trim()}`;
+  // Always trust verified JWT identity first; never accept unauthenticated caller-supplied viewerId as the sole key
+  if (req.auth?.userId) {
+    return `u:${String(req.auth.userId).trim()}`;
   }
   const ip = req.ip || req.socket?.remoteAddress || "unknown";
   const ua = String(req.headers["user-agent"] || "unknown");
@@ -464,18 +473,20 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
     if (!db.ads) db.ads = {};
     db.ads[newAd.id] = newAd;
 
-    if (!db.notifications[userId]) db.notifications[userId] = [];
-    db.notifications[userId].unshift({
+    const promoNotif = {
       id: `n_promo_${Date.now()}`,
       userId,
-      type: "system",
+      type: "system" as const,
       title: "Promotion Live 🚀",
       message: `"${title}" is now boosted across ${newAd.placements?.join(" & ")} (${pricing.symbol}${resolvedRate}/${resolvedModel}).`,
       timestamp: "Just now",
       read: false,
-    });
+    };
+    if (!db.notifications[userId]) db.notifications[userId] = [];
+    db.notifications[userId].unshift(promoNotif);
 
-    await saveDb(db);
+    await upsertAdInDb(newAd);
+    await upsertNotificationInDb(promoNotif);
     res.status(201).json({ success: true, ad: newAd });
   } catch (err: any) {
     console.error("Failed to create user promotion:", err);
@@ -546,13 +557,13 @@ adsRouter.delete("/:id", requireAuth, async (req: Request, res: Response): Promi
 });
 
 // Record Ad Impression
-adsRouter.post("/:id/impression", optionalAuth, async (req: Request, res: Response) => {
+adsRouter.post("/:id/impression", adMeterLimiter, optionalAuth, async (req: Request, res: Response) => {
   try {
     const ad = await recordAdEngagement(
       String(req.params.id),
       "impression",
       resolveViewerKey(req),
-      req.auth?.userId || req.body?.viewerId
+      req.auth?.userId
     );
     if (!ad) return res.status(404).json({ error: "Ad not found" });
     res.json({ success: true, impressions: ad.impressions, spentAmount: ad.spentAmount || 0, status: ad.status });
@@ -562,13 +573,13 @@ adsRouter.post("/:id/impression", optionalAuth, async (req: Request, res: Respon
 });
 
 // Record Video / Content View
-adsRouter.post("/:id/view", optionalAuth, async (req: Request, res: Response) => {
+adsRouter.post("/:id/view", adMeterLimiter, optionalAuth, async (req: Request, res: Response) => {
   try {
     const ad = await recordAdEngagement(
       String(req.params.id),
       "view",
       resolveViewerKey(req),
-      req.auth?.userId || req.body?.viewerId
+      req.auth?.userId
     );
     if (!ad) return res.status(404).json({ error: "Ad not found" });
     res.json({ success: true, views: ad.views || 0, spentAmount: ad.spentAmount || 0, status: ad.status });
@@ -578,13 +589,13 @@ adsRouter.post("/:id/view", optionalAuth, async (req: Request, res: Response) =>
 });
 
 // Record Ad Click
-adsRouter.post("/:id/click", optionalAuth, async (req: Request, res: Response) => {
+adsRouter.post("/:id/click", adMeterLimiter, optionalAuth, async (req: Request, res: Response) => {
   try {
     const ad = await recordAdEngagement(
       String(req.params.id),
       "click",
       resolveViewerKey(req),
-      req.auth?.userId || req.body?.viewerId
+      req.auth?.userId
     );
     if (!ad) return res.status(404).json({ error: "Ad not found" });
     res.json({ success: true, clicks: ad.clicks, spentAmount: ad.spentAmount || 0, status: ad.status });

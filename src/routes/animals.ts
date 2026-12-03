@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import { getDb, setFollowInDb, upsertAnimalInDb, upsertNotificationInDb, upsertUserInDb } from "../db";
 import { Server } from "socket.io";
 import { requireAuth } from "../middleware/auth";
 
@@ -103,6 +103,7 @@ export function createAnimalsRouter(io: Server) {
       const followKey2 = `${userId}_${animalId}`;
       let isFollowing = false;
 
+      let followNotif: any = null;
       if (db.follows[followKey1] || db.follows[followKey2]) {
         delete db.follows[followKey1];
         delete db.follows[followKey2];
@@ -114,8 +115,7 @@ export function createAnimalsRouter(io: Server) {
         isFollowing = true;
 
         if (animal.handlerId) {
-          if (!db.notifications[animal.handlerId]) db.notifications[animal.handlerId] = [];
-          db.notifications[animal.handlerId].unshift({
+          followNotif = {
             id: `n_${Date.now()}`,
             userId: animal.handlerId,
             type: "follow",
@@ -123,11 +123,16 @@ export function createAnimalsRouter(io: Server) {
             message: `Someone started following ${animal.name}!`,
             timestamp: "Just now",
             read: false
-          });
+          };
+          if (!db.notifications[animal.handlerId]) db.notifications[animal.handlerId] = [];
+          db.notifications[animal.handlerId].unshift(followNotif);
         }
       }
 
-      await saveDb(db);
+      await setFollowInDb(userId, targetId, isFollowing, animal.followersCount);
+      if (followNotif) {
+        await upsertNotificationInDb(followNotif);
+      }
 
       // Realtime Broadcast across entire app and room
       io.to(`profile_${targetId}`).emit("followers_updated", { animalId: targetId, followerCount: animal.followersCount });
@@ -175,7 +180,8 @@ export function createAnimalsRouter(io: Server) {
         if (!Array.isArray(handlerUser.animals)) handlerUser.animals = [];
         if (!handlerUser.animals.includes(id)) handlerUser.animals.push(id);
       }
-      await saveDb(db);
+      await upsertAnimalInDb(newAnimal);
+      if (handlerUser) await upsertUserInDb(handlerUser);
       io.emit("animal_created", newAnimal);
       return res.json(newAnimal);
     } catch (err) {
@@ -205,7 +211,7 @@ export function createAnimalsRouter(io: Server) {
       if (coverImage) animal.coverImage = coverImage;
       if (photos && Array.isArray(photos)) animal.photos = photos;
 
-      await saveDb(db);
+      await upsertAnimalInDb(animal);
       io.emit("animal_updated", animal);
       return res.json(animal);
     } catch (err) {

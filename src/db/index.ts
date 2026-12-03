@@ -395,7 +395,6 @@ export async function upsertAdMetricsInDb(ad: NonNullable<DatabaseSchema["ads"]>
       ad.paymentMethodId || null,
     ]
   );
-  invalidateDbCache();
 }
 
 export async function upsertMessageInDb(
@@ -433,10 +432,288 @@ export async function upsertMessageInDb(
       [m.threadId, meta.recipientId || null, meta.recipientName || null, meta.recipientAvatar || null, meta.title || null]
     );
   }
-  invalidateDbCache();
 }
 
-// ─── WRITE ────────────────────────────────────────────────────────────────
+// ─── TARGETED SINGLE-ROW WRITES ──────────────────────────────────────────
+
+export async function upsertUserInDb(u: DatabaseSchema["users"][string]) {
+  await ensureReady();
+  const uWithHash = u as any;
+  await query(`
+    INSERT INTO users (id, name, username, email, password_hash, avatar, bio, role, status, subscription_plan, animals, push_token, account_type, business_name, clinic_name, specialization, created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+    ON CONFLICT (id) DO UPDATE SET
+      name=EXCLUDED.name, username=EXCLUDED.username, email=EXCLUDED.email,
+      password_hash=COALESCE(EXCLUDED.password_hash, users.password_hash),
+      avatar=EXCLUDED.avatar, bio=EXCLUDED.bio, role=EXCLUDED.role,
+      status=EXCLUDED.status, subscription_plan=EXCLUDED.subscription_plan,
+      animals=EXCLUDED.animals, push_token=COALESCE(EXCLUDED.push_token, users.push_token),
+      account_type=EXCLUDED.account_type, business_name=EXCLUDED.business_name,
+      clinic_name=EXCLUDED.clinic_name, specialization=EXCLUDED.specialization
+  `, [
+    u.id, u.name, u.username, u.email, uWithHash.passwordHash || null, u.avatar || null, u.bio || '',
+    u.role || 'user', u.status || 'active', u.subscriptionPlan || 'free', u.animals || [],
+    u.pushToken || null,
+    u.accountType || (u.role === 'vet' ? 'vet' : u.role === 'business' ? 'business' : 'handler'),
+    u.businessName || null, u.clinicName || null, u.specialization || null,
+    u.createdAt || new Date().toISOString()
+  ]);
+}
+
+export async function upsertAnimalInDb(a: DatabaseSchema["animals"][string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO animals (id, name, username, avatar, cover_image, breed, age, location, bio,
+      handler_id, handler_name, followers_count, following_count, photos, is_verified, created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+    ON CONFLICT (id) DO UPDATE SET
+      name=EXCLUDED.name, username=EXCLUDED.username, avatar=EXCLUDED.avatar,
+      cover_image=EXCLUDED.cover_image, breed=EXCLUDED.breed, age=EXCLUDED.age,
+      location=EXCLUDED.location, bio=EXCLUDED.bio, handler_id=EXCLUDED.handler_id,
+      handler_name=EXCLUDED.handler_name, followers_count=EXCLUDED.followers_count,
+      following_count=EXCLUDED.following_count, photos=EXCLUDED.photos,
+      is_verified=EXCLUDED.is_verified
+  `, [
+    a.id, a.name, a.username, a.avatar, a.coverImage, a.breed, a.age, a.location,
+    a.bio, a.handlerId, a.handlerName, a.followersCount, a.followingCount,
+    a.photos, a.isVerified, a.createdAt
+  ]);
+}
+
+export async function setFollowInDb(
+  userId: string,
+  targetAnimalId: string,
+  isFollowing: boolean,
+  followersCount: number
+) {
+  await ensureReady();
+  if (isFollowing) {
+    await query(
+      `INSERT INTO follows (user_id, animal_id) VALUES ($1, $2) ON CONFLICT (user_id, animal_id) DO NOTHING`,
+      [userId, targetAnimalId]
+    );
+  } else {
+    await query(`DELETE FROM follows WHERE user_id = $1 AND animal_id = $2`, [userId, targetAnimalId]);
+  }
+  await query(`UPDATE animals SET followers_count = $2 WHERE id = $1`, [targetAnimalId, followersCount]);
+}
+
+export async function upsertPostInDb(p: DatabaseSchema["posts"][string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO posts (id, animal_id, animal_name, animal_avatar, animal_username,
+      video_url, image_url, caption, likes_count, comments_count, shares_count, tags,
+      audio_url, audio_name, filter_id, filter_name, filter_color, filter_opacity, filter_css,
+      is_suspended, suspension_reason, suspended_at, created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+    ON CONFLICT (id) DO UPDATE SET
+      animal_id=EXCLUDED.animal_id, animal_name=EXCLUDED.animal_name,
+      animal_avatar=EXCLUDED.animal_avatar, animal_username=EXCLUDED.animal_username,
+      caption=EXCLUDED.caption, likes_count=EXCLUDED.likes_count,
+      comments_count=EXCLUDED.comments_count, shares_count=EXCLUDED.shares_count,
+      tags=EXCLUDED.tags, video_url=EXCLUDED.video_url, image_url=EXCLUDED.image_url,
+      audio_url=EXCLUDED.audio_url, audio_name=EXCLUDED.audio_name,
+      filter_id=EXCLUDED.filter_id, filter_name=EXCLUDED.filter_name,
+      filter_color=EXCLUDED.filter_color, filter_opacity=EXCLUDED.filter_opacity,
+      filter_css=EXCLUDED.filter_css,
+      is_suspended=EXCLUDED.is_suspended, suspension_reason=EXCLUDED.suspension_reason,
+      suspended_at=EXCLUDED.suspended_at
+  `, [
+    p.id, p.animalId, p.animalName, p.animalAvatar, p.animalUsername,
+    p.videoUrl, p.imageUrl, p.caption, p.likesCount, p.commentsCount, p.sharesCount,
+    p.tags, p.audioUrl, p.audioName, p.filterId || null, p.filterName || null,
+    p.filterColor || null, p.filterOpacity ?? null, p.filterCss || null,
+    Boolean(p.isSuspended), p.suspensionReason || null, p.suspendedAt || null, p.createdAt
+  ]);
+}
+
+export async function setPostLikeInDb(userId: string, postId: string, isLiked: boolean, likesCount: number) {
+  await ensureReady();
+  if (isLiked) {
+    await query(
+      `INSERT INTO likes (user_id, post_id) VALUES ($1, $2) ON CONFLICT (user_id, post_id) DO NOTHING`,
+      [userId, postId]
+    );
+  } else {
+    await query(`DELETE FROM likes WHERE user_id = $1 AND post_id = $2`, [userId, postId]);
+  }
+  await query(`UPDATE posts SET likes_count = $2 WHERE id = $1`, [postId, likesCount]);
+}
+
+export async function upsertCommentInDb(
+  c: DatabaseSchema["comments"][string][number],
+  commentsCount?: number
+) {
+  await ensureReady();
+  await query(`
+    INSERT INTO comments (id, post_id, user_handle, avatar, text, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (id) DO NOTHING
+  `, [c.id, c.postId, c.user, c.avatar, c.text, (c as any).createdAt || new Date().toISOString()]);
+  if (commentsCount !== undefined) {
+    await query(`UPDATE posts SET comments_count = $2 WHERE id = $1`, [c.postId, commentsCount]);
+  }
+}
+
+export async function incrementPostShareInDb(postId: string, sharesCount: number) {
+  await ensureReady();
+  await query(`UPDATE posts SET shares_count = $2 WHERE id = $1`, [postId, sharesCount]);
+}
+
+export async function upsertProductInDb(p: DatabaseSchema["products"][string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO products (id, title, price, currency, category, image, rating, reviews_count,
+      description, seller_id, seller_name, seller_avatar, in_stock, approval_status, tags)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+    ON CONFLICT (id) DO UPDATE SET
+      title=EXCLUDED.title, price=EXCLUDED.price, currency=EXCLUDED.currency, category=EXCLUDED.category,
+      image=EXCLUDED.image, rating=EXCLUDED.rating, reviews_count=EXCLUDED.reviews_count,
+      description=EXCLUDED.description, seller_id=EXCLUDED.seller_id,
+      seller_name=EXCLUDED.seller_name, seller_avatar=EXCLUDED.seller_avatar,
+      in_stock=EXCLUDED.in_stock, approval_status=EXCLUDED.approval_status, tags=EXCLUDED.tags
+  `, [
+    p.id, p.title, p.price, p.currency, p.category, p.image, p.rating, p.reviewsCount,
+    p.description, p.sellerId, p.sellerName, p.sellerAvatar, p.inStock,
+    p.approvalStatus || 'pending', p.tags
+  ]);
+}
+
+export async function upsertServiceInDb(s: DatabaseSchema["services"][string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO services (id, title, provider_name, provider_avatar, category, rating,
+      reviews_count, price, image, description, location, contact_email, approval_status, provider_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+    ON CONFLICT (id) DO UPDATE SET
+      title=EXCLUDED.title, provider_name=EXCLUDED.provider_name,
+      provider_avatar=EXCLUDED.provider_avatar, category=EXCLUDED.category,
+      rating=EXCLUDED.rating, reviews_count=EXCLUDED.reviews_count, price=EXCLUDED.price,
+      image=EXCLUDED.image, description=EXCLUDED.description, location=EXCLUDED.location,
+      contact_email=EXCLUDED.contact_email, approval_status=EXCLUDED.approval_status,
+      provider_id=EXCLUDED.provider_id
+  `, [
+    s.id, s.title, s.providerName, s.providerAvatar, s.category, s.rating,
+    s.reviewsCount, s.price, s.image, s.description, s.location,
+    s.contactEmail, s.approvalStatus || 'pending', s.providerId || null
+  ]);
+}
+
+export async function upsertEventInDb(e: DatabaseSchema["events"][string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO events (id, title, date, time, location, image, attendees_count,
+      category, description, organizer_name, organizer_id, pet_type,
+      is_paid, ticket_price, currency, capacity, tickets_sold, escrow_status, status)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+    ON CONFLICT (id) DO UPDATE SET
+      title=EXCLUDED.title, date=EXCLUDED.date, time=EXCLUDED.time,
+      location=EXCLUDED.location, image=EXCLUDED.image,
+      attendees_count=EXCLUDED.attendees_count, category=EXCLUDED.category,
+      description=EXCLUDED.description, organizer_name=EXCLUDED.organizer_name,
+      organizer_id=EXCLUDED.organizer_id, pet_type=EXCLUDED.pet_type,
+      is_paid=EXCLUDED.is_paid, ticket_price=EXCLUDED.ticket_price,
+      currency=EXCLUDED.currency, capacity=EXCLUDED.capacity,
+      tickets_sold=EXCLUDED.tickets_sold, escrow_status=EXCLUDED.escrow_status,
+      status=EXCLUDED.status
+  `, [
+    e.id, e.title, e.date, e.time, e.location, e.image,
+    e.attendeesCount, e.category, e.description, e.organizerName,
+    e.organizerId || null, e.petType || 'all',
+    Boolean(e.isPaid), String(e.ticketPrice || 'Free'), e.currency || '$',
+    e.capacity ?? 100, e.ticketsSold || 0, e.escrowStatus || 'active', e.status || 'upcoming'
+  ]);
+}
+
+export async function upsertNotificationInDb(n: DatabaseSchema["notifications"][string][number]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO notifications (id, user_id, type, title, message, timestamp, is_read, thread_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+    ON CONFLICT (id) DO UPDATE SET is_read=EXCLUDED.is_read, message=EXCLUDED.message, thread_id=COALESCE(EXCLUDED.thread_id, notifications.thread_id)
+  `, [n.id, n.userId, n.type, n.title, n.message, n.timestamp, n.read, n.threadId || null]);
+}
+
+export async function markAllNotificationsReadInDb(userId: string) {
+  await ensureReady();
+  await query(`UPDATE notifications SET is_read = true WHERE user_id = $1`, [userId]);
+}
+
+export async function upsertReportInDb(r: NonNullable<DatabaseSchema["reports"]>[string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO reports (id, target_type, target_id, target_title, reason, reporter_name, status)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)
+    ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status
+  `, [r.id, r.targetType, r.targetId, r.targetTitle, r.reason, r.reporterName, r.status]);
+}
+
+export async function upsertAuditLogInDb(l: DatabaseSchema["auditLogs"][number]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO audit_logs (id, admin_name, action, details, timestamp)
+    VALUES ($1,$2,$3,$4,$5)
+    ON CONFLICT (id) DO NOTHING
+  `, [l.id, l.adminName, l.action, l.details, l.timestamp]);
+}
+
+export async function upsertAdInDb(a: NonNullable<DatabaseSchema["ads"]>[string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO ads (
+      id, owner_id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
+      caption, category, sponsor_badge, cta_text, cta_url, cta_price, status, target_type, target_id,
+      billing_model, currency, country_code, unit_rate, budget_cap, spent_amount, pending_charge,
+      total_billed, charge_threshold, placements, billing_status, payment_method_id,
+      impressions, views, clicks, created_at
+    )
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
+    ON CONFLICT (id) DO UPDATE SET
+      owner_id=EXCLUDED.owner_id,
+      title=EXCLUDED.title, advertiser_name=EXCLUDED.advertiser_name,
+      advertiser_avatar=EXCLUDED.advertiser_avatar, ad_type=EXCLUDED.ad_type,
+      media_url=EXCLUDED.media_url, caption=EXCLUDED.caption, category=EXCLUDED.category,
+      sponsor_badge=EXCLUDED.sponsor_badge, cta_text=EXCLUDED.cta_text, cta_url=EXCLUDED.cta_url,
+      cta_price=EXCLUDED.cta_price, status=EXCLUDED.status, target_type=EXCLUDED.target_type, target_id=EXCLUDED.target_id,
+      billing_model=EXCLUDED.billing_model, currency=EXCLUDED.currency, country_code=EXCLUDED.country_code,
+      unit_rate=EXCLUDED.unit_rate, budget_cap=EXCLUDED.budget_cap, spent_amount=EXCLUDED.spent_amount,
+      pending_charge=EXCLUDED.pending_charge, total_billed=EXCLUDED.total_billed,
+      charge_threshold=EXCLUDED.charge_threshold, placements=EXCLUDED.placements,
+      billing_status=EXCLUDED.billing_status, payment_method_id=EXCLUDED.payment_method_id,
+      impressions=EXCLUDED.impressions, views=EXCLUDED.views, clicks=EXCLUDED.clicks
+  `, [
+    a.id, a.ownerId || null, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
+    a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.ctaPrice || null, a.status,
+    a.targetType, a.targetId || null,
+    a.billingModel || "click", a.currency || "NGN", a.countryCode || "NG",
+    a.unitRate ?? 50, a.budgetCap ?? 5000, a.spentAmount ?? 0, a.pendingCharge ?? 0,
+    a.totalBilled ?? 0, a.chargeThreshold ?? 2500,
+    a.placements && a.placements.length > 0 ? a.placements : ["feed", "explore"],
+    a.billingStatus || "ok", a.paymentMethodId || null,
+    a.impressions || 0, a.views || 0, a.clicks || 0, a.createdAt
+  ]);
+}
+
+export async function upsertSoundInDb(s: NonNullable<DatabaseSchema["sounds"]>[string]) {
+  await ensureReady();
+  await query(`
+    INSERT INTO sounds (id, title, artist, duration, category, is_promoted, sponsor_badge,
+      cover_url, preview_url, usage_count, external_url, status, created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+    ON CONFLICT (id) DO UPDATE SET
+      title=EXCLUDED.title, artist=EXCLUDED.artist, duration=EXCLUDED.duration,
+      category=EXCLUDED.category, is_promoted=EXCLUDED.is_promoted,
+      sponsor_badge=EXCLUDED.sponsor_badge, cover_url=EXCLUDED.cover_url,
+      preview_url=EXCLUDED.preview_url, usage_count=EXCLUDED.usage_count,
+      external_url=EXCLUDED.external_url, status=EXCLUDED.status
+  `, [
+    s.id, s.title, s.artist, s.duration, s.category, s.isPromoted,
+    s.sponsorBadge, s.coverUrl, s.previewUrl, s.usageCount,
+    s.externalUrl || null, s.status, s.createdAt
+  ]);
+}
+
+// ─── WRITE (Bulk fallback; prefer targeted upserts above in routes) ───────
 // Serialize saveDb writes to prevent concurrent partial overwrites.
 let saveQueue: Promise<void> = Promise.resolve();
 
@@ -453,251 +730,37 @@ async function persistDb(data: DatabaseSchema): Promise<void> {
   try {
     await ensureReady();
 
-  // Upsert users (preserving password_hash!)
-  for (const u of Object.values(data.users)) {
-    const uWithHash = u as any;
-    await query(`
-      INSERT INTO users (id, name, username, email, password_hash, avatar, bio, role, status, subscription_plan, animals, push_token, account_type, business_name, clinic_name, specialization, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-      ON CONFLICT (id) DO UPDATE SET
-        name=EXCLUDED.name, username=EXCLUDED.username, email=EXCLUDED.email,
-        password_hash=COALESCE(EXCLUDED.password_hash, users.password_hash),
-        avatar=EXCLUDED.avatar, bio=EXCLUDED.bio, role=EXCLUDED.role,
-        status=EXCLUDED.status, subscription_plan=EXCLUDED.subscription_plan,
-        animals=EXCLUDED.animals, push_token=COALESCE(EXCLUDED.push_token, users.push_token),
-        account_type=EXCLUDED.account_type, business_name=EXCLUDED.business_name,
-        clinic_name=EXCLUDED.clinic_name, specialization=EXCLUDED.specialization
-    `, [u.id, u.name, u.username, u.email, uWithHash.passwordHash || null, u.avatar || null, u.bio || '', u.role || 'user', u.status || 'active',
-        u.subscriptionPlan || 'free', u.animals || [], u.pushToken || null,
-        u.accountType || (u.role === 'vet' ? 'vet' : u.role === 'business' ? 'business' : 'handler'),
-        u.businessName || null, u.clinicName || null, u.specialization || null, u.createdAt || new Date().toISOString()]);
-  }
-
-  // Upsert animals
-  for (const a of Object.values(data.animals)) {
-    await query(`
-      INSERT INTO animals (id, name, username, avatar, cover_image, breed, age, location, bio,
-        handler_id, handler_name, followers_count, following_count, photos, is_verified, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-      ON CONFLICT (id) DO UPDATE SET
-        name=EXCLUDED.name, username=EXCLUDED.username, avatar=EXCLUDED.avatar,
-        cover_image=EXCLUDED.cover_image, breed=EXCLUDED.breed, age=EXCLUDED.age,
-        location=EXCLUDED.location, bio=EXCLUDED.bio, handler_id=EXCLUDED.handler_id,
-        handler_name=EXCLUDED.handler_name, followers_count=EXCLUDED.followers_count,
-        following_count=EXCLUDED.following_count, photos=EXCLUDED.photos,
-        is_verified=EXCLUDED.is_verified
-    `, [a.id, a.name, a.username, a.avatar, a.coverImage, a.breed, a.age, a.location,
-        a.bio, a.handlerId, a.handlerName, a.followersCount, a.followingCount,
-        a.photos, a.isVerified, a.createdAt]);
-  }
-
-  // Upsert posts
-  for (const p of Object.values(data.posts)) {
-    await query(`
-      INSERT INTO posts (id, animal_id, animal_name, animal_avatar, animal_username,
-        video_url, image_url, caption, likes_count, comments_count, shares_count, tags,
-        audio_url, audio_name, filter_id, filter_name, filter_color, filter_opacity, filter_css,
-        is_suspended, suspension_reason, suspended_at, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
-      ON CONFLICT (id) DO UPDATE SET
-        animal_id=EXCLUDED.animal_id, animal_name=EXCLUDED.animal_name,
-        animal_avatar=EXCLUDED.animal_avatar, animal_username=EXCLUDED.animal_username,
-        caption=EXCLUDED.caption, likes_count=EXCLUDED.likes_count,
-        comments_count=EXCLUDED.comments_count, shares_count=EXCLUDED.shares_count,
-        tags=EXCLUDED.tags, video_url=EXCLUDED.video_url, image_url=EXCLUDED.image_url,
-        audio_url=EXCLUDED.audio_url, audio_name=EXCLUDED.audio_name,
-        filter_id=EXCLUDED.filter_id, filter_name=EXCLUDED.filter_name,
-        filter_color=EXCLUDED.filter_color, filter_opacity=EXCLUDED.filter_opacity,
-        filter_css=EXCLUDED.filter_css,
-        is_suspended=EXCLUDED.is_suspended, suspension_reason=EXCLUDED.suspension_reason,
-        suspended_at=EXCLUDED.suspended_at
-    `, [p.id, p.animalId, p.animalName, p.animalAvatar, p.animalUsername,
-        p.videoUrl, p.imageUrl, p.caption, p.likesCount, p.commentsCount, p.sharesCount,
-        p.tags, p.audioUrl, p.audioName, p.filterId || null, p.filterName || null,
-        p.filterColor || null, p.filterOpacity ?? null, p.filterCss || null,
-        Boolean(p.isSuspended), p.suspensionReason || null, p.suspendedAt || null, p.createdAt]);
-  }
-
-  // Upsert products
-  for (const p of Object.values(data.products)) {
-    await query(`
-      INSERT INTO products (id, title, price, currency, category, image, rating, reviews_count,
-        description, seller_id, seller_name, seller_avatar, in_stock, approval_status, tags)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-      ON CONFLICT (id) DO UPDATE SET
-        title=EXCLUDED.title, price=EXCLUDED.price, currency=EXCLUDED.currency, category=EXCLUDED.category,
-        image=EXCLUDED.image, rating=EXCLUDED.rating, reviews_count=EXCLUDED.reviews_count,
-        description=EXCLUDED.description, seller_id=EXCLUDED.seller_id,
-        seller_name=EXCLUDED.seller_name, seller_avatar=EXCLUDED.seller_avatar,
-        in_stock=EXCLUDED.in_stock, approval_status=EXCLUDED.approval_status, tags=EXCLUDED.tags
-    `, [p.id, p.title, p.price, p.currency, p.category, p.image, p.rating, p.reviewsCount,
-        p.description, p.sellerId, p.sellerName, p.sellerAvatar, p.inStock,
-        p.approvalStatus || 'pending', p.tags]);
-  }
-
-  // Upsert services
-  for (const s of Object.values(data.services)) {
-    await query(`
-      INSERT INTO services (id, title, provider_name, provider_avatar, category, rating,
-        reviews_count, price, image, description, location, contact_email, approval_status, provider_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-      ON CONFLICT (id) DO UPDATE SET
-        title=EXCLUDED.title, provider_name=EXCLUDED.provider_name,
-        provider_avatar=EXCLUDED.provider_avatar, category=EXCLUDED.category,
-        rating=EXCLUDED.rating, reviews_count=EXCLUDED.reviews_count, price=EXCLUDED.price,
-        image=EXCLUDED.image, description=EXCLUDED.description, location=EXCLUDED.location,
-        contact_email=EXCLUDED.contact_email, approval_status=EXCLUDED.approval_status,
-        provider_id=EXCLUDED.provider_id
-    `, [s.id, s.title, s.providerName, s.providerAvatar, s.category, s.rating,
-        s.reviewsCount, s.price, s.image, s.description, s.location,
-        s.contactEmail, s.approvalStatus || 'pending', s.providerId || null]);
-  }
-
-  // Upsert events
-  for (const e of Object.values(data.events)) {
-    await query(`
-      INSERT INTO events (id, title, date, time, location, image, attendees_count,
-        category, description, organizer_name, organizer_id, pet_type,
-        is_paid, ticket_price, currency, capacity, tickets_sold, escrow_status, status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-      ON CONFLICT (id) DO UPDATE SET
-        title=EXCLUDED.title, date=EXCLUDED.date, time=EXCLUDED.time,
-        location=EXCLUDED.location, image=EXCLUDED.image,
-        attendees_count=EXCLUDED.attendees_count, category=EXCLUDED.category,
-        description=EXCLUDED.description, organizer_name=EXCLUDED.organizer_name,
-        organizer_id=EXCLUDED.organizer_id, pet_type=EXCLUDED.pet_type,
-        is_paid=EXCLUDED.is_paid, ticket_price=EXCLUDED.ticket_price,
-        currency=EXCLUDED.currency, capacity=EXCLUDED.capacity,
-        tickets_sold=EXCLUDED.tickets_sold, escrow_status=EXCLUDED.escrow_status,
-        status=EXCLUDED.status
-    `, [e.id, e.title, e.date, e.time, e.location, e.image,
-        e.attendeesCount, e.category, e.description, e.organizerName,
-        e.organizerId || null, e.petType || 'all',
-        Boolean(e.isPaid), String(e.ticketPrice || 'Free'), e.currency || '$',
-        e.capacity ?? 100, e.ticketsSold || 0, e.escrowStatus || 'active', e.status || 'upcoming']);
-  }
-
-  // Upsert notifications (flat)
-  for (const userNotifs of Object.values(data.notifications || {})) {
-    for (const n of userNotifs) {
-      await query(`
-        INSERT INTO notifications (id, user_id, type, title, message, timestamp, is_read, thread_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-        ON CONFLICT (id) DO UPDATE SET is_read=EXCLUDED.is_read, message=EXCLUDED.message, thread_id=COALESCE(EXCLUDED.thread_id, notifications.thread_id)
-      `, [n.id, n.userId, n.type, n.title, n.message, n.timestamp, n.read, n.threadId || null]);
+    for (const u of Object.values(data.users)) await upsertUserInDb(u);
+    for (const a of Object.values(data.animals)) await upsertAnimalInDb(a);
+    for (const p of Object.values(data.posts)) await upsertPostInDb(p);
+    for (const p of Object.values(data.products)) await upsertProductInDb(p);
+    for (const s of Object.values(data.services)) await upsertServiceInDb(s);
+    for (const e of Object.values(data.events)) await upsertEventInDb(e);
+    for (const userNotifs of Object.values(data.notifications || {})) {
+      for (const n of userNotifs) await upsertNotificationInDb(n);
     }
-  }
-
-  // Upsert thread_meta
-  for (const [tid, tm] of Object.entries(data.threadMeta || {})) {
-    await query(`
-      INSERT INTO thread_meta (thread_id, recipient_id, recipient_name, recipient_avatar, title, updated_at)
-      VALUES ($1,$2,$3,$4,$5,NOW())
-      ON CONFLICT (thread_id) DO UPDATE SET
-        recipient_id=COALESCE(EXCLUDED.recipient_id, thread_meta.recipient_id),
-        recipient_name=COALESCE(EXCLUDED.recipient_name, thread_meta.recipient_name),
-        recipient_avatar=COALESCE(EXCLUDED.recipient_avatar, thread_meta.recipient_avatar),
-        title=COALESCE(EXCLUDED.title, thread_meta.title),
-        updated_at=NOW()
-    `, [tid, tm.recipientId || null, tm.recipientName || null, tm.recipientAvatar || null, tm.title || null]);
-  }
-
-  // Upsert comments (grouped by post_id)
-  for (const postComments of Object.values(data.comments || {})) {
-    for (const c of postComments) {
+    for (const [tid, tm] of Object.entries(data.threadMeta || {})) {
       await query(`
-        INSERT INTO comments (id, post_id, user_handle, avatar, text, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        ON CONFLICT (id) DO NOTHING
-      `, [c.id, c.postId, c.user, c.avatar, c.text, (c as any).createdAt || new Date().toISOString()]);
+        INSERT INTO thread_meta (thread_id, recipient_id, recipient_name, recipient_avatar, title, updated_at)
+        VALUES ($1,$2,$3,$4,$5,NOW())
+        ON CONFLICT (thread_id) DO UPDATE SET
+          recipient_id=COALESCE(EXCLUDED.recipient_id, thread_meta.recipient_id),
+          recipient_name=COALESCE(EXCLUDED.recipient_name, thread_meta.recipient_name),
+          recipient_avatar=COALESCE(EXCLUDED.recipient_avatar, thread_meta.recipient_avatar),
+          title=COALESCE(EXCLUDED.title, thread_meta.title),
+          updated_at=NOW()
+      `, [tid, tm.recipientId || null, tm.recipientName || null, tm.recipientAvatar || null, tm.title || null]);
     }
-  }
-
-  // Upsert messages (flat)
-  for (const threadMsgs of Object.values(data.messages || {})) {
-    for (const m of threadMsgs) {
-      await query(`
-        INSERT INTO messages (id, thread_id, sender_id, recipient_id, recipient_name, recipient_avatar, sender_name, sender_avatar, text, timestamp)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-        ON CONFLICT (id) DO NOTHING
-      `, [m.id, m.threadId, m.senderId, (m as any).recipientId || null, (m as any).recipientName || null, (m as any).recipientAvatar || null, m.senderName, m.senderAvatar, m.text, m.timestamp]);
+    for (const postComments of Object.values(data.comments || {})) {
+      for (const c of postComments) await upsertCommentInDb(c);
     }
-  }
-
-  // Upsert reports
-  for (const r of Object.values(data.reports || {})) {
-    await query(`
-      INSERT INTO reports (id, target_type, target_id, target_title, reason, reporter_name, status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7)
-      ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status
-    `, [r.id, r.targetType, r.targetId, r.targetTitle, r.reason, r.reporterName, r.status]);
-  }
-
-  // Upsert audit logs
-  for (const l of (data.auditLogs || [])) {
-    await query(`
-      INSERT INTO audit_logs (id, admin_name, action, details, timestamp)
-      VALUES ($1,$2,$3,$4,$5)
-      ON CONFLICT (id) DO NOTHING
-    `, [l.id, l.adminName, l.action, l.details, l.timestamp]);
-  }
-
-  // Upsert ads
-  for (const a of Object.values(data.ads || {})) {
-    await query(`
-      INSERT INTO ads (
-        id, owner_id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
-        caption, category, sponsor_badge, cta_text, cta_url, cta_price, status, target_type, target_id,
-        billing_model, currency, country_code, unit_rate, budget_cap, spent_amount, pending_charge,
-        total_billed, charge_threshold, placements, billing_status, payment_method_id,
-        impressions, views, clicks, created_at
-      )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
-      ON CONFLICT (id) DO UPDATE SET
-        owner_id=EXCLUDED.owner_id,
-        title=EXCLUDED.title, advertiser_name=EXCLUDED.advertiser_name,
-        advertiser_avatar=EXCLUDED.advertiser_avatar, ad_type=EXCLUDED.ad_type,
-        media_url=EXCLUDED.media_url, caption=EXCLUDED.caption, category=EXCLUDED.category,
-        sponsor_badge=EXCLUDED.sponsor_badge, cta_text=EXCLUDED.cta_text, cta_url=EXCLUDED.cta_url,
-        cta_price=EXCLUDED.cta_price, status=EXCLUDED.status, target_type=EXCLUDED.target_type, target_id=EXCLUDED.target_id,
-        billing_model=EXCLUDED.billing_model, currency=EXCLUDED.currency, country_code=EXCLUDED.country_code,
-        unit_rate=EXCLUDED.unit_rate, budget_cap=EXCLUDED.budget_cap, spent_amount=EXCLUDED.spent_amount,
-        pending_charge=EXCLUDED.pending_charge, total_billed=EXCLUDED.total_billed,
-        charge_threshold=EXCLUDED.charge_threshold, placements=EXCLUDED.placements,
-        billing_status=EXCLUDED.billing_status, payment_method_id=EXCLUDED.payment_method_id,
-        impressions=EXCLUDED.impressions, views=EXCLUDED.views, clicks=EXCLUDED.clicks
-    `, [
-      a.id, a.ownerId || null, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
-      a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.ctaPrice || null, a.status,
-      a.targetType, a.targetId || null,
-      a.billingModel || "click", a.currency || "NGN", a.countryCode || "NG",
-      a.unitRate ?? 50, a.budgetCap ?? 5000, a.spentAmount ?? 0, a.pendingCharge ?? 0,
-      a.totalBilled ?? 0, a.chargeThreshold ?? 2500,
-      a.placements && a.placements.length > 0 ? a.placements : ["feed", "explore"],
-      a.billingStatus || "ok", a.paymentMethodId || null,
-      a.impressions || 0, a.views || 0, a.clicks || 0, a.createdAt
-    ]);
-  }
-
-  // Upsert sounds
-  for (const s of Object.values(data.sounds || {})) {
-    await query(`
-      INSERT INTO sounds (id, title, artist, duration, category, is_promoted, sponsor_badge,
-        cover_url, preview_url, usage_count, external_url, status, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-      ON CONFLICT (id) DO UPDATE SET
-        title=EXCLUDED.title, artist=EXCLUDED.artist, duration=EXCLUDED.duration,
-        category=EXCLUDED.category, is_promoted=EXCLUDED.is_promoted,
-        sponsor_badge=EXCLUDED.sponsor_badge, cover_url=EXCLUDED.cover_url,
-        preview_url=EXCLUDED.preview_url, usage_count=EXCLUDED.usage_count,
-        external_url=EXCLUDED.external_url, status=EXCLUDED.status
-    `, [s.id, s.title, s.artist, s.duration, s.category, s.isPromoted,
-        s.sponsorBadge, s.coverUrl, s.previewUrl, s.usageCount,
-        s.externalUrl || null, s.status, s.createdAt]);
-  }
-
-  // Sync follows table from in-memory follows dict
-  // (individual follow/unfollow ops are handled directly in the animals route)
+    for (const threadMsgs of Object.values(data.messages || {})) {
+      for (const m of threadMsgs) await upsertMessageInDb(m as any);
+    }
+    for (const r of Object.values(data.reports || {})) await upsertReportInDb(r);
+    for (const l of (data.auditLogs || [])) await upsertAuditLogInDb(l);
+    for (const a of Object.values(data.ads || {})) await upsertAdInDb(a);
+    for (const s of Object.values(data.sounds || {})) await upsertSoundInDb(s);
   } catch (err) {
     console.warn("Neon Postgres sync failed:", err);
     throw err;

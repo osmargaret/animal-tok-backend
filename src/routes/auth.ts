@@ -1,6 +1,6 @@
 import { Router, Request, Response } from "express";
 import bcrypt from "bcryptjs";
-import { getDb, saveDb } from "../db";
+import { getDb, upsertAnimalInDb, upsertUserInDb } from "../db";
 import { query } from "../db/postgres";
 import { sendOtpEmail, sendWelcomeEmail, sendRegistrationOtpEmail } from "../lib/email";
 import { User, AnimalProfile } from "../types";
@@ -205,7 +205,10 @@ authRouter.post("/verify-registration", async (req: Request, res: Response): Pro
     }
 
     db.users[userId] = newUser as User;
-    await saveDb(db);
+    await upsertUserInDb(newUser as User);
+    if (newAnimal) {
+      await upsertAnimalInDb(newAnimal);
+    }
 
     // Clean up verification entry
     pendingRegistrations.delete(cleanEmail);
@@ -381,7 +384,7 @@ authRouter.put("/me", requireAuth, async (req: Request, res: Response): Promise<
     if (avatar) user.avatar = avatar;
     if (businessName !== undefined) user.businessName = businessName;
 
-    await saveDb(db);
+    await upsertUserInDb(user);
     const { passwordHash: _ph, ...safeUser } = user as any;
     return res.json({ success: true, user: safeUser });
   } catch (err) {
@@ -500,12 +503,11 @@ authRouter.post("/reset-password", async (req: Request, res: Response): Promise<
     // Update in Neon Postgres
     await query("UPDATE users SET password_hash = $1 WHERE LOWER(email) = $2", [newHash, cleanEmail]);
 
-    // Update in-memory DB and reset TTL
+    // Update in-memory DB cache (Postgres row was already updated above)
     const db = await getDb();
     const user = Object.values(db.users).find((u) => (u.email || "").toLowerCase() === cleanEmail);
     if (user) {
       (user as any).passwordHash = newHash;
-      await saveDb(db);
     }
 
     return res.json({ success: true, message: "Your password has been reset successfully! You can now log in." });

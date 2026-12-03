@@ -1,5 +1,10 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import {
+  getDb,
+  markAllNotificationsReadInDb,
+  upsertNotificationInDb,
+  upsertUserInDb,
+} from "../db";
 import { Server } from "socket.io";
 import { NotificationItem } from "../types";
 import { requireAuth } from "../middleware/auth";
@@ -38,8 +43,8 @@ export function createNotificationsRouter(io: Server) {
 
       if (db.notifications[userId]) {
         db.notifications[userId].forEach(n => { n.read = true; });
-        await saveDb(db);
       }
+      await markAllNotificationsReadInDb(userId);
 
       // Real-time emit to user room that notifications are read
       io.to(`user_${userId}`).emit("notifications_cleared", { userId });
@@ -73,7 +78,7 @@ export function createNotificationsRouter(io: Server) {
 
       if (!db.notifications[targetUserId]) db.notifications[targetUserId] = [];
       db.notifications[targetUserId].unshift(newNotification);
-      await saveDb(db);
+      await upsertNotificationInDb(newNotification);
 
       // Real-time broadcast to the user's personal socket room
       io.to(`user_${targetUserId}`).emit("new_notification", newNotification);
@@ -96,7 +101,7 @@ export function createNotificationsRouter(io: Server) {
       const db = await getDb();
       if (db.users[userId]) {
         db.users[userId].pushToken = pushToken;
-        await saveDb(db);
+        await upsertUserInDb(db.users[userId]);
         console.log(`📱 Push token registered for user ${userId}: ${pushToken.slice(0, 24)}...`);
       }
 

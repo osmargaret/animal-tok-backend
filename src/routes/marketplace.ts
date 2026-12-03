@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import { getDb, upsertProductInDb, upsertServiceInDb } from "../db";
 import { Product, Service } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
 import { requireAuth } from "../middleware/auth";
@@ -79,7 +79,7 @@ marketplaceRouter.post("/products", requireAuth, async (req: Request, res: Respo
     };
 
     db.products[productId] = newProduct;
-    await saveDb(db);
+    await upsertProductInDb(newProduct);
 
     return res.status(201).json(newProduct);
   } catch (err) {
@@ -156,7 +156,7 @@ marketplaceRouter.post("/services", requireAuth, async (req: Request, res: Respo
     };
 
     db.services[serviceId] = newService;
-    await saveDb(db);
+    await upsertServiceInDb(newService);
 
     return res.status(201).json(newService);
   } catch (err) {
