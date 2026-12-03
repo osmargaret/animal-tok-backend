@@ -2,17 +2,15 @@ import { Router, Request, Response } from "express";
 import { getDb, saveDb } from "../db";
 import { Server } from "socket.io";
 import { NotificationItem } from "../types";
+import { requireAuth } from "../middleware/auth";
 
 export function createNotificationsRouter(io: Server) {
   const router = Router();
 
-  // Get Notifications for User
-  router.get("/", async (req: Request, res: Response) => {
+  // Get Notifications for authenticated User
+  router.get("/", requireAuth, async (req: Request, res: Response) => {
     try {
-      const userId = req.query.userId as string;
-      if (!userId || userId === "null" || userId === "undefined") {
-        return res.json([]);
-      }
+      const userId = req.auth!.userId;
       const db = await getDb();
       const notifications = db.notifications[userId] || [
         {
@@ -33,12 +31,9 @@ export function createNotificationsRouter(io: Server) {
   });
 
   // Mark Notifications as read
-  router.post("/read-all", async (req: Request, res: Response) => {
+  router.post("/read-all", requireAuth, async (req: Request, res: Response) => {
     try {
-      const userId = req.body.userId as string;
-      if (!userId || userId === "null" || userId === "undefined") {
-        return res.json({ success: true });
-      }
+      const userId = req.auth!.userId;
       const db = await getDb();
 
       if (db.notifications[userId]) {
@@ -56,17 +51,18 @@ export function createNotificationsRouter(io: Server) {
   });
 
   // Create & send notification directly
-  router.post("/send", async (req: Request, res: Response) => {
+  router.post("/send", requireAuth, async (req: Request, res: Response) => {
     try {
       const { userId, type, title, message, threadId } = req.body;
-      if (!userId || !title || !message) {
-        return res.status(400).json({ error: "userId, title, and message are required" });
+      const targetUserId = req.auth!.isAdmin && userId ? String(userId) : req.auth!.userId;
+      if (!title || !message) {
+        return res.status(400).json({ error: "title and message are required" });
       }
 
       const db = await getDb();
       const newNotification: NotificationItem = {
         id: `n_${Date.now()}`,
-        userId,
+        userId: targetUserId,
         type: type || "system",
         title,
         message,
@@ -75,12 +71,12 @@ export function createNotificationsRouter(io: Server) {
         threadId,
       };
 
-      if (!db.notifications[userId]) db.notifications[userId] = [];
-      db.notifications[userId].unshift(newNotification);
+      if (!db.notifications[targetUserId]) db.notifications[targetUserId] = [];
+      db.notifications[targetUserId].unshift(newNotification);
       await saveDb(db);
 
       // Real-time broadcast to the user's personal socket room
-      io.to(`user_${userId}`).emit("new_notification", newNotification);
+      io.to(`user_${targetUserId}`).emit("new_notification", newNotification);
 
       res.status(201).json(newNotification);
     } catch (err) {
@@ -88,12 +84,13 @@ export function createNotificationsRouter(io: Server) {
     }
   });
 
-  // Register push notification token for user
-  router.post("/register-token", async (req: Request, res: Response): Promise<any> => {
+  // Register push notification token for authenticated user
+  router.post("/register-token", requireAuth, async (req: Request, res: Response): Promise<any> => {
     try {
-      const { userId, pushToken } = req.body;
-      if (!userId || !pushToken) {
-        return res.status(400).json({ error: "userId and pushToken are required" });
+      const userId = req.auth!.userId;
+      const { pushToken } = req.body;
+      if (!pushToken) {
+        return res.status(400).json({ error: "pushToken is required" });
       }
 
       const db = await getDb();

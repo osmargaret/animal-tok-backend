@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { getDb, saveDb } from "../db";
 import { Product, Service } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
+import { requireAuth } from "../middleware/auth";
 
 export const marketplaceRouter = Router();
 
@@ -35,10 +36,16 @@ marketplaceRouter.get("/products/:id", async (req: Request, res: Response) => {
 });
 
 // Add new Product (for handlers / business users)
-marketplaceRouter.post("/products", async (req: Request, res: Response): Promise<any> => {
+marketplaceRouter.post("/products", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
-    let { title, price, category, image, description, sellerId } = req.body;
+    let { title, price, category, image, description, sellerId, currency } = req.body;
+    const authUserId = req.auth!.userId;
     const db = await getDb();
+
+    let resolvedSellerId = authUserId;
+    if (sellerId && (sellerId === authUserId || db.animals?.[sellerId]?.handlerId === authUserId)) {
+      resolvedSellerId = sellerId;
+    }
 
     // If image is base64, upload to Cloudinary
     if (image && image.startsWith("data:")) {
@@ -50,20 +57,20 @@ marketplaceRouter.post("/products", async (req: Request, res: Response): Promise
       }
     }
 
-    const user = db.users[sellerId || "u_1"];
+    const user = db.users[authUserId];
 
     const productId = `prod_${Date.now()}`;
     const newProduct: Product = {
       id: productId,
       title: title || "New Pet Item",
       price: Number(price) || 19.99,
-      currency: "$",
+      currency: currency === "₦" || currency === "NGN" ? "₦" : "$",
       category: category || "General",
       image: image || "https://images.unsplash.com/photo-1545249390-6bdfa286032f?w=500&auto=format&fit=crop&q=80",
       rating: 5.0,
       reviewsCount: 1,
       description: description || "Quality item for your pet.",
-      sellerId: user ? user.id : (sellerId || "u_1"),
+      sellerId: resolvedSellerId,
       sellerName: user ? (user.businessName || user.clinicName || user.name) : "Verified Seller",
       sellerAvatar: user ? user.avatar : "🐾",
       inStock: true,
@@ -110,9 +117,10 @@ marketplaceRouter.get("/services/:id", async (req: Request, res: Response) => {
 });
 
 // Add new Service
-marketplaceRouter.post("/services", async (req: Request, res: Response): Promise<any> => {
+marketplaceRouter.post("/services", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
     let { title, price, category, image, description, providerId, location } = req.body;
+    const authUserId = req.auth!.userId;
     const db = await getDb();
 
     if (image && image.startsWith("data:")) {
@@ -124,22 +132,22 @@ marketplaceRouter.post("/services", async (req: Request, res: Response): Promise
       }
     }
 
-    const resolvedOwnerId =
-      providerId && db.animals?.[providerId]?.handlerId
-        ? db.animals[providerId].handlerId
-        : providerId;
-    const user = db.users[resolvedOwnerId || "u_1"];
+    let resolvedProviderId = authUserId;
+    if (providerId && (providerId === authUserId || db.animals?.[providerId]?.handlerId === authUserId)) {
+      resolvedProviderId = providerId;
+    }
+    const user = db.users[authUserId];
     const serviceId = `srv_${Date.now()}`;
     const newService: Service = {
       id: serviceId,
       title: title || "Pet Service",
-      price: price ? (String(price).startsWith("$") ? String(price) : `$${price}`) : "$30",
+      price: price ? String(price) : "$30",
       category: category || "Care",
       image: image || "https://images.unsplash.com/photo-1548767797-d8c844163c4c?w=500&auto=format&fit=crop&q=80",
       rating: 5.0,
       reviewsCount: 1,
       description: description || "Professional pet service.",
-      providerId: providerId || (user ? user.id : "u_1"),
+      providerId: resolvedProviderId,
       providerName: user ? (user.clinicName || user.businessName || user.name) : "Verified Provider",
       providerAvatar: user ? user.avatar : "🐾",
       location: location || "Austin, TX",

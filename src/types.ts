@@ -3,6 +3,7 @@ export interface User {
   name: string;
   username: string;
   email: string;
+  passwordHash?: string;
   avatar: string;
   bio?: string;
   role: 'user' | 'business' | 'admin' | 'vet';

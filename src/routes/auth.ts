@@ -1,18 +1,17 @@
 import { Router, Request, Response } from "express";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import { getDb, saveDb } from "../db";
 import { query } from "../db/postgres";
 import { sendOtpEmail, sendWelcomeEmail, sendRegistrationOtpEmail } from "../lib/email";
 import { User, AnimalProfile } from "../types";
+import { optionalAuth, requireAuth, signUserToken } from "../middleware/auth";
 
 export const authRouter = Router();
 
-const JWT_SECRET = process.env.JWT_SECRET || "CHANGE_ME_USE_ENV_VAR";
 const SALT_ROUNDS = 12;
 
-function signToken(userId: string): string {
-  return jwt.sign({ userId }, JWT_SECRET, { expiresIn: "30d" });
+function allowSandboxOtpFallback(): boolean {
+  return !process.env.EMAIL_FROM || process.env.ALLOW_OTP_FALLBACK === "true";
 }
 
 interface PendingRegistration {
@@ -112,7 +111,7 @@ authRouter.post("/register", async (req: Request, res: Response): Promise<any> =
       requiresOtp: true,
       email: cleanEmail,
       message: `A 6-digit verification code has been sent to ${cleanEmail}. Please enter it to complete registration.`,
-      otp: !sent ? otp : undefined, // fallback OTP provided if email service runs in sandbox
+      otp: !sent && allowSandboxOtpFallback() ? otp : undefined,
     });
   } catch (err: any) {
     console.error("Registration error:", err);
@@ -221,7 +220,7 @@ authRouter.post("/verify-registration", async (req: Request, res: Response): Pro
       petName: pending.petName,
     }).catch((e) => console.warn("Welcome email async notice:", e));
 
-    const token = signToken(userId);
+    const token = signUserToken(userId, resolvedRole);
     const { passwordHash: _ph, ...safeUser } = newUser as any;
     res.status(201).json({
       success: true,
@@ -279,7 +278,7 @@ authRouter.post("/resend-registration-otp", async (req: Request, res: Response):
     res.json({
       success: true,
       message: `A new verification code has been sent to ${cleanEmail}.`,
-      otp: !sent ? newOtp : undefined,
+      otp: !sent && allowSandboxOtpFallback() ? newOtp : undefined,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to resend verification code." });
@@ -312,54 +311,66 @@ authRouter.post("/login", async (req: Request, res: Response): Promise<any> => {
       return res.status(401).json({ error: "Invalid credentials." });
     }
 
-    // Check password if hash exists; if no hash yet (legacy/seeded user), allow and update hash
-    const userWithHash = user as any;
-    if (userWithHash.passwordHash) {
-      const valid = await bcrypt.compare(password, userWithHash.passwordHash);
-      if (!valid) {
-        return res.status(401).json({ error: "Invalid credentials." });
-      }
-    } else {
-      // First login for seeded/legacy account: set password now
-      const hash = await bcrypt.hash(password, SALT_ROUNDS);
-      userWithHash.passwordHash = hash;
-      await saveDb(db);
+    if (user.status === "banned" || user.status === "suspended") {
+      return res.status(403).json({ error: `Your account is currently ${user.status}. Please contact support.` });
     }
 
-    const token = signToken(user.id);
-    const firstAnimalId = user.animals && user.animals[0];
-    const animal = firstAnimalId ? db.animals[firstAnimalId] : null;
+    const userWithHash = user as any;
+    if (!userWithHash.passwordHash) {
+      return res.status(401).json({
+        error: "Password setup required for this account. Please tap Forgot Password to set a password.",
+      });
+    }
+    const valid = await bcrypt.compare(password, userWithHash.passwordHash);
+    if (!valid) {
+      return res.status(401).json({ error: "Invalid credentials." });
+    }
+
+    const token = signUserToken(user.id, user.role);
+    const userAnimals = Object.values(db.animals || {}).filter(
+      (a) => a.handlerId === user.id || (Array.isArray(user.animals) && user.animals.includes(a.id))
+    );
+    const animal = userAnimals[0] || null;
 
     const { passwordHash: _ph, ...safeUser } = userWithHash;
-    res.json({ user: safeUser, animal, token });
+    res.json({ user: safeUser, animal, animals: userAnimals, token });
   } catch (err: any) {
     console.error("Login error:", err);
     res.status(500).json({ error: "Login failed." });
   }
 });
 
-// Get current user profile
-authRouter.get("/me", async (req: Request, res: Response): Promise<any> => {
+// Get current or public handler profile
+authRouter.get("/me", optionalAuth, async (req: Request, res: Response): Promise<any> => {
   try {
-    const userId = (req.query.userId as string) || "u_3";
+    const requestedId = String(req.query.userId || req.auth?.userId || "").trim();
+    if (!requestedId) {
+      return res.status(401).json({ error: "Authentication or userId is required" });
+    }
     const db = await getDb();
-    const user = db.users[userId];
+    const user = db.users[requestedId];
     if (!user) return res.status(404).json({ error: "User not found" });
 
-    const userAnimals = user.animals.map(id => db.animals[id]).filter(Boolean);
+    const userAnimals = Object.values(db.animals || {}).filter(
+      (a) => a.handlerId === user.id || (Array.isArray(user.animals) && user.animals.includes(a.id))
+    );
     const { passwordHash: _ph, ...safeUser } = user as any;
+    if (req.auth?.userId !== requestedId && !req.auth?.isAdmin) {
+      delete safeUser.email;
+      delete safeUser.pushToken;
+    }
     res.json({ user: safeUser, animals: userAnimals });
   } catch (err) {
     res.status(500).json({ error: "Failed to fetch current user" });
   }
 });
 
-// Update user / handler profile
-authRouter.put("/me", async (req: Request, res: Response): Promise<any> => {
+// Update authenticated user / handler profile
+authRouter.put("/me", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
-    const { userId, name, username, bio, avatar } = req.body;
+    const { name, username, bio, avatar, businessName } = req.body;
     const db = await getDb();
-    const targetUserId = userId || (req.query.userId as string) || "u_3";
+    const targetUserId = req.auth!.userId;
     const user = db.users[targetUserId];
 
     if (!user) return res.status(404).json({ error: "User not found" });
@@ -368,6 +379,7 @@ authRouter.put("/me", async (req: Request, res: Response): Promise<any> => {
     if (username) user.username = username;
     if (bio !== undefined) user.bio = bio;
     if (avatar) user.avatar = avatar;
+    if (businessName !== undefined) user.businessName = businessName;
 
     await saveDb(db);
     const { passwordHash: _ph, ...safeUser } = user as any;
@@ -414,8 +426,7 @@ authRouter.post("/forgot-password", async (req: Request, res: Response): Promise
     return res.json({
       success: true,
       sent,
-      // Fallback OTP provided if Resend test domain blocks external recipients
-      otp: !sent ? otp : undefined,
+      otp: !sent && allowSandboxOtpFallback() ? otp : undefined,
       message: sent
         ? `A 6-digit verification code has been sent to ${cleanEmail}.`
         : `A 6-digit verification code has been created for ${cleanEmail}.`

@@ -3,6 +3,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { uploadBufferToCloudinary, uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
+import { requireAuth } from "../middleware/auth";
 
 export const uploadRouter = Router();
 
@@ -100,6 +101,7 @@ const upload = multer({
 // Single file upload endpoint (images, videos, audio)
 uploadRouter.post(
   "/",
+  requireAuth,
   upload.single("file"),
   async (req: Request, res: Response): Promise<any> => {
     try {

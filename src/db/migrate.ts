@@ -359,13 +359,60 @@ export async function runMigrations() {
     )
   `);
 
-  // Media filter columns on posts table
+  // Media filter & moderation columns on posts, events, notifications, and users
   await query(`
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS filter_id TEXT;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS filter_name TEXT;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS filter_color TEXT;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS filter_opacity NUMERIC;
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS filter_css TEXT;
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN DEFAULT false;
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS suspension_reason TEXT;
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS suspended_at TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS business_name TEXT;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS is_paid BOOLEAN DEFAULT false;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS ticket_price TEXT DEFAULT 'Free';
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT '$';
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS capacity INTEGER DEFAULT 100;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS tickets_sold INTEGER DEFAULT 0;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS escrow_status TEXT DEFAULT 'active';
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'upcoming';
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS thread_id TEXT;
+  `);
+
+  // Thread metadata for direct messages
+  await query(`
+    CREATE TABLE IF NOT EXISTS thread_meta (
+      thread_id TEXT PRIMARY KEY,
+      recipient_id TEXT,
+      recipient_name TEXT,
+      recipient_avatar TEXT,
+      title TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  // Admin accounts & team members
+  await query(`
+    CREATE TABLE IF NOT EXISTS admin_accounts (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'Super Admin',
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  await query(`
+    CREATE TABLE IF NOT EXISTS team_members (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'Moderator',
+      status TEXT NOT NULL DEFAULT 'pending',
+      invited_at TEXT
+    )
   `);
 
   console.log("✅ Neon Postgres migrations complete.");

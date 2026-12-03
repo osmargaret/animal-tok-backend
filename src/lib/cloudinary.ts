@@ -1,11 +1,23 @@
 import { v2 as cloudinary, UploadApiResponse } from "cloudinary";
 
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "lo1xfi5f",
-  api_key: process.env.CLOUDINARY_API_KEY || "114821646633185",
-  api_secret: process.env.CLOUDINARY_API_SECRET || "tonFsu6zLPilRLekgNb6j_qJYPg",
-  secure: true
-});
+const CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME?.trim() || "";
+const CLOUDINARY_API_KEY = process.env.CLOUDINARY_API_KEY?.trim() || "";
+const CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET?.trim() || "";
+
+export const isCloudinaryConfigured = Boolean(
+  CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET
+);
+
+if (isCloudinaryConfigured) {
+  cloudinary.config({
+    cloud_name: CLOUDINARY_CLOUD_NAME,
+    api_key: CLOUDINARY_API_KEY,
+    api_secret: CLOUDINARY_API_SECRET,
+    secure: true,
+  });
+} else {
+  console.warn("⚠️ Cloudinary credentials are not fully set in environment variables.");
+}
 
 /**
  * Upload a file Buffer directly to Cloudinary using upload_stream

@@ -1,8 +1,10 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import crypto from "crypto";
+import { deleteRowFromDb, getDb, saveDb, upsertAdMetricsInDb } from "../db";
 import { query } from "../db/postgres";
 import { AdCampaign } from "../types";
 import { chargeSavedCardForAd, getCardForBilling, resolveCountryBilling } from "./payments";
+import { optionalAuth, requireAuth } from "../middleware/auth";
 
 export const adsRouter = Router();
 
@@ -68,9 +70,19 @@ const recentEngagements = new Map<string, number>();
 const DEDUPE_MS = 10 * 60 * 1000;
 const chargingAds = new Set<string>();
 
-function isDuplicateEngagement(adId: string, eventType: string, viewerId?: string): boolean {
-  if (!viewerId) return false;
-  const key = `${adId}:${eventType}:${viewerId}`;
+function resolveViewerKey(req: Request): string {
+  const authedOrParam = req.auth?.userId || req.body?.viewerId;
+  if (authedOrParam && String(authedOrParam).trim()) {
+    return `u:${String(authedOrParam).trim()}`;
+  }
+  const ip = req.ip || req.socket?.remoteAddress || "unknown";
+  const ua = String(req.headers["user-agent"] || "unknown");
+  const digest = crypto.createHash("sha256").update(`${ip}|${ua}`).digest("hex").slice(0, 16);
+  return `anon:${digest}`;
+}
+
+function isDuplicateEngagement(adId: string, eventType: string, viewerKey: string): boolean {
+  const key = `${adId}:${eventType}:${viewerKey}`;
   const last = recentEngagements.get(key) || 0;
   const now = Date.now();
   if (now - last < DEDUPE_MS) {
@@ -122,7 +134,7 @@ async function processAutoChargeIfNeeded(ad: AdCampaign, reason: "threshold" | "
         targetAd.billingStatus = "payment_failed";
         targetAd.status = "paused";
       }
-      await saveDb(db);
+      await upsertAdMetricsInDb(targetAd);
     }
   } finally {
     chargingAds.delete(ad.id);
@@ -132,24 +144,27 @@ async function processAutoChargeIfNeeded(ad: AdCampaign, reason: "threshold" | "
 async function recordAdEngagement(
   adId: string,
   eventType: "impression" | "view" | "click",
-  viewerId?: string
+  viewerKey: string,
+  viewerUserId?: string
 ) {
   const db = await getDb();
   const ad = db.ads?.[adId];
   if (!ad) return null;
 
   // Never bill the creator when previewing or interacting with their own promoted item
-  const isOwnerViewer = Boolean(viewerId && ad.ownerId && String(viewerId) === String(ad.ownerId));
-  const duplicate = isDuplicateEngagement(adId, eventType, viewerId);
+  const isOwnerViewer = Boolean(viewerUserId && ad.ownerId && String(viewerUserId) === String(ad.ownerId));
+  const duplicate = isDuplicateEngagement(adId, eventType, viewerKey);
 
-  if (!duplicate) {
-    if (eventType === "impression") ad.impressions = (Number(ad.impressions) || 0) + 1;
-    else if (eventType === "view") ad.views = (Number(ad.views) || 0) + 1;
-    else if (eventType === "click") ad.clicks = (Number(ad.clicks) || 0) + 1;
+  if (duplicate) {
+    return ad;
   }
 
+  if (eventType === "impression") ad.impressions = (Number(ad.impressions) || 0) + 1;
+  else if (eventType === "view") ad.views = (Number(ad.views) || 0) + 1;
+  else if (eventType === "click") ad.clicks = (Number(ad.clicks) || 0) + 1;
+
   let settledReason: "threshold" | "budget_completed" | null = null;
-  if (!isOwnerViewer && !duplicate && ad.status === "active" && ad.ownerId) {
+  if (!isOwnerViewer && ad.status === "active" && ad.ownerId) {
     const model = ad.billingModel || "click";
     if (model === eventType) {
       const rate = Number(ad.unitRate || 0);
@@ -173,7 +188,7 @@ async function recordAdEngagement(
     }
   }
 
-  await saveDb(db);
+  await upsertAdMetricsInDb(ad);
 
   if (settledReason) {
     processAutoChargeIfNeeded(ad, settledReason).catch((e) =>
@@ -195,10 +210,9 @@ adsRouter.get("/pricing", (req: Request, res: Response) => {
 });
 
 // Get creator's own campaigns + charge receipts
-adsRouter.get("/mine", async (req: Request, res: Response) => {
+adsRouter.get("/mine", requireAuth, async (req: Request, res: Response) => {
   try {
-    const userId = String(req.query.userId || "").trim();
-    if (!userId) return res.json({ campaigns: [], charges: [] });
+    const userId = req.auth!.userId;
 
     const db = await getDb();
     const campaigns = Object.values(db.ads || {})
@@ -258,10 +272,10 @@ adsRouter.get("/", async (req: Request, res: Response) => {
 });
 
 // Creator Self-Serve Promote: boost a Product, Service, Event, or Video/Post using saved Paystack card
-adsRouter.post("/promote", async (req: Request, res: Response): Promise<any> => {
+adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
+    const userId = req.auth!.userId;
     const {
-      userId,
       targetType,
       targetId,
       billingModel,
@@ -281,8 +295,8 @@ adsRouter.post("/promote", async (req: Request, res: Response): Promise<any> => 
       advertiserAvatar: snapAdvertiserAvatar,
     } = req.body;
 
-    if (!userId || !targetType || !targetId) {
-      return res.status(400).json({ error: "userId, targetType, and targetId are required." });
+    if (!targetType || !targetId) {
+      return res.status(400).json({ error: "targetType and targetId are required." });
     }
 
     const validTypes = ["product", "service", "event", "post"];
@@ -470,14 +484,15 @@ adsRouter.post("/promote", async (req: Request, res: Response): Promise<any> => 
 });
 
 // Update campaign status / rate / budget / placements by owner
-adsRouter.patch("/:id", async (req: Request, res: Response): Promise<any> => {
+adsRouter.patch("/:id", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
     const id = String(req.params.id);
-    const { userId, status, budgetCap, unitRate, billingModel, placements, paymentMethodId, settleNow } = req.body;
+    const userId = req.auth!.userId;
+    const { status, budgetCap, unitRate, billingModel, placements, paymentMethodId, settleNow } = req.body;
     const db = await getDb();
     const ad = db.ads?.[id];
     if (!ad) return res.status(404).json({ error: "Campaign not found" });
-    if (ad.ownerId && userId && ad.ownerId !== userId) {
+    if (ad.ownerId !== userId && !req.auth!.isAdmin) {
       return res.status(403).json({ error: "Not authorized to modify this campaign" });
     }
 
@@ -495,7 +510,7 @@ adsRouter.patch("/:id", async (req: Request, res: Response): Promise<any> => {
       if (ad.billingStatus === "payment_failed") ad.billingStatus = "ok";
     }
 
-    await saveDb(db);
+    await upsertAdMetricsInDb(ad);
 
     if (settleNow || status === "completed" || status === "paused") {
       processAutoChargeIfNeeded(ad, status === "completed" ? "budget_completed" : "manual_settle").catch(() => {});
@@ -508,14 +523,14 @@ adsRouter.patch("/:id", async (req: Request, res: Response): Promise<any> => {
 });
 
 // Delete campaign
-adsRouter.delete("/:id", async (req: Request, res: Response): Promise<any> => {
+adsRouter.delete("/:id", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
     const id = String(req.params.id);
-    const userId = String(req.query.userId || req.body?.userId || "");
+    const userId = req.auth!.userId;
     const db = await getDb();
     const ad = db.ads?.[id];
     if (!ad) return res.status(404).json({ error: "Campaign not found" });
-    if (ad.ownerId && userId && ad.ownerId !== userId) {
+    if (ad.ownerId !== userId && !req.auth!.isAdmin) {
       return res.status(403).json({ error: "Not authorized to delete this campaign" });
     }
 
@@ -523,8 +538,7 @@ adsRouter.delete("/:id", async (req: Request, res: Response): Promise<any> => {
       await processAutoChargeIfNeeded(ad, "manual_settle").catch(() => {});
     }
     delete db.ads![id];
-    await saveDb(db);
-    await query("DELETE FROM ads WHERE id = $1", [id]).catch(() => {});
+    await deleteRowFromDb("ads", id);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to delete campaign" });
@@ -532,9 +546,14 @@ adsRouter.delete("/:id", async (req: Request, res: Response): Promise<any> => {
 });
 
 // Record Ad Impression
-adsRouter.post("/:id/impression", async (req: Request, res: Response) => {
+adsRouter.post("/:id/impression", optionalAuth, async (req: Request, res: Response) => {
   try {
-    const ad = await recordAdEngagement(String(req.params.id), "impression", req.body?.viewerId);
+    const ad = await recordAdEngagement(
+      String(req.params.id),
+      "impression",
+      resolveViewerKey(req),
+      req.auth?.userId || req.body?.viewerId
+    );
     if (!ad) return res.status(404).json({ error: "Ad not found" });
     res.json({ success: true, impressions: ad.impressions, spentAmount: ad.spentAmount || 0, status: ad.status });
   } catch (err) {
@@ -543,9 +562,14 @@ adsRouter.post("/:id/impression", async (req: Request, res: Response) => {
 });
 
 // Record Video / Content View
-adsRouter.post("/:id/view", async (req: Request, res: Response) => {
+adsRouter.post("/:id/view", optionalAuth, async (req: Request, res: Response) => {
   try {
-    const ad = await recordAdEngagement(String(req.params.id), "view", req.body?.viewerId);
+    const ad = await recordAdEngagement(
+      String(req.params.id),
+      "view",
+      resolveViewerKey(req),
+      req.auth?.userId || req.body?.viewerId
+    );
     if (!ad) return res.status(404).json({ error: "Ad not found" });
     res.json({ success: true, views: ad.views || 0, spentAmount: ad.spentAmount || 0, status: ad.status });
   } catch (err) {
@@ -554,9 +578,14 @@ adsRouter.post("/:id/view", async (req: Request, res: Response) => {
 });
 
 // Record Ad Click
-adsRouter.post("/:id/click", async (req: Request, res: Response) => {
+adsRouter.post("/:id/click", optionalAuth, async (req: Request, res: Response) => {
   try {
-    const ad = await recordAdEngagement(String(req.params.id), "click", req.body?.viewerId);
+    const ad = await recordAdEngagement(
+      String(req.params.id),
+      "click",
+      resolveViewerKey(req),
+      req.auth?.userId || req.body?.viewerId
+    );
     if (!ad) return res.status(404).json({ error: "Ad not found" });
     res.json({ success: true, clicks: ad.clicks, spentAmount: ad.spentAmount || 0, status: ad.status });
   } catch (err) {

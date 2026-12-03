@@ -10,14 +10,20 @@ import { DatabaseSchema } from "../types";
 import { initialDbData } from "./initialData";
 import { runMigrations } from "./migrate";
 
-let migrated = false;
+let readyPromise: Promise<void> | null = null;
 
 /** Run migrations once on first call, then seed initial data if tables are empty. */
-async function ensureReady() {
-  if (migrated) return;
-  migrated = true;
-  await runMigrations();
-  await seedIfEmpty();
+export async function ensureReady() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      await runMigrations();
+      await seedIfEmpty();
+    })().catch((err) => {
+      readyPromise = null;
+      throw err;
+    });
+  }
+  return readyPromise;
 }
 
 async function seedIfEmpty() {
@@ -83,7 +89,7 @@ export async function getDb(): Promise<DatabaseSchema> {
     const [
       usersRes, animalsRes, followsRes, postsRes, likesRes, commentsRes,
       productsRes, servicesRes, eventsRes, notificationsRes, messagesRes,
-      reportsRes, auditLogsRes, adsRes, soundsRes
+      reportsRes, auditLogsRes, adsRes, soundsRes, threadMetaRes
     ] = await Promise.all([
       query("SELECT * FROM users ORDER BY created_at"),
       query("SELECT * FROM animals ORDER BY created_at"),
@@ -100,16 +106,19 @@ export async function getDb(): Promise<DatabaseSchema> {
       query("SELECT * FROM audit_logs ORDER BY created_at DESC"),
       query("SELECT * FROM ads ORDER BY created_at DESC"),
       query("SELECT * FROM sounds ORDER BY created_at DESC"),
+      query("SELECT * FROM thread_meta").catch(() => ({ rows: [] as any[] })),
     ]);
 
-  // Reconstruct the users dict
+  // Reconstruct the users dict (keep passwordHash internal; route serializers strip it)
   const users: DatabaseSchema["users"] = {};
   for (const u of usersRes.rows) {
     users[u.id] = {
       id: u.id, name: u.name, username: u.username, email: u.email,
+      passwordHash: u.password_hash || undefined,
       avatar: u.avatar, bio: u.bio, role: u.role, status: u.status,
       subscriptionPlan: u.subscription_plan,
       accountType: u.account_type || (u.role === 'vet' ? 'vet' : u.role === 'business' ? 'business' : 'handler'),
+      businessName: u.business_name || undefined,
       clinicName: u.clinic_name || undefined,
       specialization: u.specialization || undefined,
       animals: u.animals || [],
@@ -149,6 +158,9 @@ export async function getDb(): Promise<DatabaseSchema> {
       audioUrl: p.audio_url, audioName: p.audio_name, createdAt: p.created_at,
       filterId: p.filter_id, filterName: p.filter_name, filterColor: p.filter_color,
       filterOpacity: p.filter_opacity ? Number(p.filter_opacity) : undefined, filterCss: p.filter_css,
+      isSuspended: Boolean(p.is_suspended),
+      suspensionReason: p.suspension_reason || undefined,
+      suspendedAt: p.suspended_at || undefined,
     };
   }
 
@@ -204,6 +216,13 @@ export async function getDb(): Promise<DatabaseSchema> {
       petType: e.pet_type || 'all',
       organizerId: e.organizer_id || undefined,
       description: e.description, organizerName: e.organizer_name,
+      isPaid: Boolean(e.is_paid),
+      ticketPrice: e.ticket_price || 'Free',
+      currency: e.currency || '$',
+      capacity: e.capacity !== null && e.capacity !== undefined ? Number(e.capacity) : 100,
+      ticketsSold: Number(e.tickets_sold || 0),
+      escrowStatus: e.escrow_status || 'active',
+      status: e.status || 'upcoming',
     };
   }
 
@@ -214,6 +233,7 @@ export async function getDb(): Promise<DatabaseSchema> {
     notifications[n.user_id].push({
       id: n.id, userId: n.user_id, type: n.type, title: n.title,
       message: n.message, timestamp: n.timestamp, read: n.is_read,
+      threadId: n.thread_id || undefined,
     });
   }
 
@@ -299,45 +319,158 @@ export async function getDb(): Promise<DatabaseSchema> {
     };
   }
 
-  inMemoryDb = { users, animals, follows, posts, likes, comments, products, services, events, notifications, messages, reports, auditLogs, ads, sounds };
+  // Thread metadata dict
+  const threadMeta: NonNullable<DatabaseSchema["threadMeta"]> = {};
+  for (const tm of (threadMetaRes.rows || [])) {
+    threadMeta[tm.thread_id] = {
+      recipientId: tm.recipient_id || undefined,
+      recipientName: tm.recipient_name || undefined,
+      recipientAvatar: tm.recipient_avatar || undefined,
+      title: tm.title || undefined,
+    };
+  }
+
+  inMemoryDb = { users, animals, follows, posts, likes, comments, products, services, events, notifications, messages, threadMeta, reports, auditLogs, ads, sounds };
     inMemoryCachedAt = Date.now();
     return inMemoryDb;
   } catch (err) {
     console.warn("Neon Postgres fetch failed, using memory/fallback:", err);
-    if (!inMemoryDb) {
-      inMemoryDb = JSON.parse(JSON.stringify(initialDbData));
+    if (inMemoryDb) {
+      return inMemoryDb;
     }
+    if (process.env.NODE_ENV === "production" && process.env.DATABASE_URL) {
+      throw err;
+    }
+    inMemoryDb = JSON.parse(JSON.stringify(initialDbData));
     return inMemoryDb!;
   }
 }
 
+export function invalidateDbCache() {
+  inMemoryCachedAt = 0;
+}
+
+export async function deleteRowFromDb(table: "posts" | "products" | "services" | "events" | "ads" | "sounds" | "team_members", id: string) {
+  await ensureReady();
+  await query(`DELETE FROM ${table} WHERE id = $1`, [id]);
+  if (table === "posts") {
+    await query(`DELETE FROM comments WHERE post_id = $1`, [id]).catch(() => {});
+    await query(`DELETE FROM likes WHERE post_id = $1`, [id]).catch(() => {});
+  }
+  invalidateDbCache();
+}
+
+export async function upsertAdMetricsInDb(ad: NonNullable<DatabaseSchema["ads"]>[string]) {
+  await ensureReady();
+  await query(
+    `UPDATE ads SET
+      impressions = $2,
+      views = $3,
+      clicks = $4,
+      spent_amount = $5,
+      pending_charge = $6,
+      total_billed = $7,
+      billing_status = $8,
+      status = $9,
+      budget_cap = $10,
+      unit_rate = $11,
+      billing_model = $12,
+      placements = $13,
+      payment_method_id = $14
+     WHERE id = $1`,
+    [
+      ad.id,
+      ad.impressions || 0,
+      ad.views || 0,
+      ad.clicks || 0,
+      ad.spentAmount || 0,
+      ad.pendingCharge || 0,
+      ad.totalBilled || 0,
+      ad.billingStatus || "ok",
+      ad.status,
+      ad.budgetCap ?? 5000,
+      ad.unitRate ?? 50,
+      ad.billingModel || "click",
+      ad.placements && ad.placements.length > 0 ? ad.placements : ["feed", "explore"],
+      ad.paymentMethodId || null,
+    ]
+  );
+  invalidateDbCache();
+}
+
+export async function upsertMessageInDb(
+  m: DatabaseSchema["messages"][string][number],
+  meta?: { recipientId?: string; recipientName?: string; recipientAvatar?: string; title?: string }
+) {
+  await ensureReady();
+  await query(
+    `INSERT INTO messages (id, thread_id, sender_id, recipient_id, recipient_name, recipient_avatar, sender_name, sender_avatar, text, timestamp)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      m.id,
+      m.threadId,
+      m.senderId,
+      m.recipientId || null,
+      m.recipientName || null,
+      m.recipientAvatar || null,
+      m.senderName,
+      m.senderAvatar,
+      m.text,
+      m.timestamp,
+    ]
+  );
+  if (meta) {
+    await query(
+      `INSERT INTO thread_meta (thread_id, recipient_id, recipient_name, recipient_avatar, title, updated_at)
+       VALUES ($1,$2,$3,$4,$5,NOW())
+       ON CONFLICT (thread_id) DO UPDATE SET
+         recipient_id = COALESCE(EXCLUDED.recipient_id, thread_meta.recipient_id),
+         recipient_name = COALESCE(EXCLUDED.recipient_name, thread_meta.recipient_name),
+         recipient_avatar = COALESCE(EXCLUDED.recipient_avatar, thread_meta.recipient_avatar),
+         title = COALESCE(EXCLUDED.title, thread_meta.title),
+         updated_at = NOW()`,
+      [m.threadId, meta.recipientId || null, meta.recipientName || null, meta.recipientAvatar || null, meta.title || null]
+    );
+  }
+  invalidateDbCache();
+}
+
 // ─── WRITE ────────────────────────────────────────────────────────────────
-// Instead of replacing the whole DB, each route mutates specific rows.
-// saveDb reconstructs diffs and upserts changed rows.
+// Serialize saveDb writes to prevent concurrent partial overwrites.
+let saveQueue: Promise<void> = Promise.resolve();
 
 export async function saveDb(data: DatabaseSchema): Promise<void> {
-  // Update in-memory cache and reset its timestamp so next read is fresh from Neon
   inMemoryDb = data;
-  inMemoryCachedAt = 0; // force refresh on next getDb() call
+  inMemoryCachedAt = 0;
 
+  const task = saveQueue.then(() => persistDb(data));
+  saveQueue = task.catch(() => {});
+  return task;
+}
+
+async function persistDb(data: DatabaseSchema): Promise<void> {
   try {
     await ensureReady();
 
-  // Upsert users
+  // Upsert users (preserving password_hash!)
   for (const u of Object.values(data.users)) {
+    const uWithHash = u as any;
     await query(`
-      INSERT INTO users (id, name, username, email, avatar, bio, role, status, subscription_plan, animals, push_token, account_type, clinic_name, specialization, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+      INSERT INTO users (id, name, username, email, password_hash, avatar, bio, role, status, subscription_plan, animals, push_token, account_type, business_name, clinic_name, specialization, created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
       ON CONFLICT (id) DO UPDATE SET
         name=EXCLUDED.name, username=EXCLUDED.username, email=EXCLUDED.email,
+        password_hash=COALESCE(EXCLUDED.password_hash, users.password_hash),
         avatar=EXCLUDED.avatar, bio=EXCLUDED.bio, role=EXCLUDED.role,
         status=EXCLUDED.status, subscription_plan=EXCLUDED.subscription_plan,
         animals=EXCLUDED.animals, push_token=COALESCE(EXCLUDED.push_token, users.push_token),
-        account_type=EXCLUDED.account_type, clinic_name=EXCLUDED.clinic_name, specialization=EXCLUDED.specialization
-    `, [u.id, u.name, u.username, u.email, u.avatar || null, u.bio || '', u.role || 'user', u.status || 'active',
+        account_type=EXCLUDED.account_type, business_name=EXCLUDED.business_name,
+        clinic_name=EXCLUDED.clinic_name, specialization=EXCLUDED.specialization
+    `, [u.id, u.name, u.username, u.email, uWithHash.passwordHash || null, u.avatar || null, u.bio || '', u.role || 'user', u.status || 'active',
         u.subscriptionPlan || 'free', u.animals || [], u.pushToken || null,
         u.accountType || (u.role === 'vet' ? 'vet' : u.role === 'business' ? 'business' : 'handler'),
-        u.clinicName || null, u.specialization || null, u.createdAt || new Date().toISOString()]);
+        u.businessName || null, u.clinicName || null, u.specialization || null, u.createdAt || new Date().toISOString()]);
   }
 
   // Upsert animals
@@ -363,8 +496,9 @@ export async function saveDb(data: DatabaseSchema): Promise<void> {
     await query(`
       INSERT INTO posts (id, animal_id, animal_name, animal_avatar, animal_username,
         video_url, image_url, caption, likes_count, comments_count, shares_count, tags,
-        audio_url, audio_name, filter_id, filter_name, filter_color, filter_opacity, filter_css, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+        audio_url, audio_name, filter_id, filter_name, filter_color, filter_opacity, filter_css,
+        is_suspended, suspension_reason, suspended_at, created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
       ON CONFLICT (id) DO UPDATE SET
         animal_id=EXCLUDED.animal_id, animal_name=EXCLUDED.animal_name,
         animal_avatar=EXCLUDED.animal_avatar, animal_username=EXCLUDED.animal_username,
@@ -374,11 +508,14 @@ export async function saveDb(data: DatabaseSchema): Promise<void> {
         audio_url=EXCLUDED.audio_url, audio_name=EXCLUDED.audio_name,
         filter_id=EXCLUDED.filter_id, filter_name=EXCLUDED.filter_name,
         filter_color=EXCLUDED.filter_color, filter_opacity=EXCLUDED.filter_opacity,
-        filter_css=EXCLUDED.filter_css
+        filter_css=EXCLUDED.filter_css,
+        is_suspended=EXCLUDED.is_suspended, suspension_reason=EXCLUDED.suspension_reason,
+        suspended_at=EXCLUDED.suspended_at
     `, [p.id, p.animalId, p.animalName, p.animalAvatar, p.animalUsername,
         p.videoUrl, p.imageUrl, p.caption, p.likesCount, p.commentsCount, p.sharesCount,
         p.tags, p.audioUrl, p.audioName, p.filterId || null, p.filterName || null,
-        p.filterColor || null, p.filterOpacity ?? null, p.filterCss || null, p.createdAt]);
+        p.filterColor || null, p.filterOpacity ?? null, p.filterCss || null,
+        Boolean(p.isSuspended), p.suspensionReason || null, p.suspendedAt || null, p.createdAt]);
   }
 
   // Upsert products
@@ -388,7 +525,7 @@ export async function saveDb(data: DatabaseSchema): Promise<void> {
         description, seller_id, seller_name, seller_avatar, in_stock, approval_status, tags)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
       ON CONFLICT (id) DO UPDATE SET
-        title=EXCLUDED.title, price=EXCLUDED.price, category=EXCLUDED.category,
+        title=EXCLUDED.title, price=EXCLUDED.price, currency=EXCLUDED.currency, category=EXCLUDED.category,
         image=EXCLUDED.image, rating=EXCLUDED.rating, reviews_count=EXCLUDED.reviews_count,
         description=EXCLUDED.description, seller_id=EXCLUDED.seller_id,
         seller_name=EXCLUDED.seller_name, seller_avatar=EXCLUDED.seller_avatar,
@@ -420,28 +557,49 @@ export async function saveDb(data: DatabaseSchema): Promise<void> {
   for (const e of Object.values(data.events)) {
     await query(`
       INSERT INTO events (id, title, date, time, location, image, attendees_count,
-        category, description, organizer_name, organizer_id, pet_type)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        category, description, organizer_name, organizer_id, pet_type,
+        is_paid, ticket_price, currency, capacity, tickets_sold, escrow_status, status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
       ON CONFLICT (id) DO UPDATE SET
         title=EXCLUDED.title, date=EXCLUDED.date, time=EXCLUDED.time,
         location=EXCLUDED.location, image=EXCLUDED.image,
         attendees_count=EXCLUDED.attendees_count, category=EXCLUDED.category,
         description=EXCLUDED.description, organizer_name=EXCLUDED.organizer_name,
-        organizer_id=EXCLUDED.organizer_id, pet_type=EXCLUDED.pet_type
+        organizer_id=EXCLUDED.organizer_id, pet_type=EXCLUDED.pet_type,
+        is_paid=EXCLUDED.is_paid, ticket_price=EXCLUDED.ticket_price,
+        currency=EXCLUDED.currency, capacity=EXCLUDED.capacity,
+        tickets_sold=EXCLUDED.tickets_sold, escrow_status=EXCLUDED.escrow_status,
+        status=EXCLUDED.status
     `, [e.id, e.title, e.date, e.time, e.location, e.image,
         e.attendeesCount, e.category, e.description, e.organizerName,
-        e.organizerId || null, e.petType || 'all']);
+        e.organizerId || null, e.petType || 'all',
+        Boolean(e.isPaid), String(e.ticketPrice || 'Free'), e.currency || '$',
+        e.capacity ?? 100, e.ticketsSold || 0, e.escrowStatus || 'active', e.status || 'upcoming']);
   }
 
   // Upsert notifications (flat)
   for (const userNotifs of Object.values(data.notifications || {})) {
     for (const n of userNotifs) {
       await query(`
-        INSERT INTO notifications (id, user_id, type, title, message, timestamp, is_read)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)
-        ON CONFLICT (id) DO UPDATE SET is_read=EXCLUDED.is_read, message=EXCLUDED.message
-      `, [n.id, n.userId, n.type, n.title, n.message, n.timestamp, n.read]);
+        INSERT INTO notifications (id, user_id, type, title, message, timestamp, is_read, thread_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        ON CONFLICT (id) DO UPDATE SET is_read=EXCLUDED.is_read, message=EXCLUDED.message, thread_id=COALESCE(EXCLUDED.thread_id, notifications.thread_id)
+      `, [n.id, n.userId, n.type, n.title, n.message, n.timestamp, n.read, n.threadId || null]);
     }
+  }
+
+  // Upsert thread_meta
+  for (const [tid, tm] of Object.entries(data.threadMeta || {})) {
+    await query(`
+      INSERT INTO thread_meta (thread_id, recipient_id, recipient_name, recipient_avatar, title, updated_at)
+      VALUES ($1,$2,$3,$4,$5,NOW())
+      ON CONFLICT (thread_id) DO UPDATE SET
+        recipient_id=COALESCE(EXCLUDED.recipient_id, thread_meta.recipient_id),
+        recipient_name=COALESCE(EXCLUDED.recipient_name, thread_meta.recipient_name),
+        recipient_avatar=COALESCE(EXCLUDED.recipient_avatar, thread_meta.recipient_avatar),
+        title=COALESCE(EXCLUDED.title, thread_meta.title),
+        updated_at=NOW()
+    `, [tid, tm.recipientId || null, tm.recipientName || null, tm.recipientAvatar || null, tm.title || null]);
   }
 
   // Upsert comments (grouped by post_id)
@@ -541,7 +699,8 @@ export async function saveDb(data: DatabaseSchema): Promise<void> {
   // Sync follows table from in-memory follows dict
   // (individual follow/unfollow ops are handled directly in the animals route)
   } catch (err) {
-    console.warn("Background Neon Postgres sync failed:", err);
+    console.warn("Neon Postgres sync failed:", err);
+    throw err;
   }
 }
 

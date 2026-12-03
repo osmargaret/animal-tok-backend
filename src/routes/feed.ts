@@ -1,10 +1,11 @@
 import { Router, Request, Response } from "express";
 import path from "path";
 import fs from "fs";
-import { getDb, saveDb } from "../db";
+import { deleteRowFromDb, getDb, saveDb } from "../db";
 import { Server } from "socket.io";
 import { Post, PostComment } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
+import { requireAuth } from "../middleware/auth";
 
 const uploadsDir = path.join(__dirname, "../../uploads");
 
@@ -46,8 +47,15 @@ export function createFeedRouter(io: Server) {
 
       const page = Math.max(1, parseInt(req.query.page as string) || 1);
       const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string) || 10));
+      const focusPostId = String(req.query.focusPostId || "").trim();
       const startIndex = (page - 1) * limit;
-      const paginatedPosts = allPosts.slice(startIndex, startIndex + limit);
+      let paginatedPosts = allPosts.slice(startIndex, startIndex + limit);
+      if (focusPostId && page === 1 && !paginatedPosts.some((p) => String(p.id) === focusPostId)) {
+        const focused = allPosts.find((p) => String(p.id) === focusPostId);
+        if (focused) {
+          paginatedPosts = [focused, ...paginatedPosts.slice(0, Math.max(0, limit - 1))];
+        }
+      }
       const hasMore = startIndex + limit < allPosts.length;
 
       // Interleave active feed-placement ads every 4 posts (prioritized by selected rate)
@@ -110,8 +118,9 @@ export function createFeedRouter(io: Server) {
   });
 
   // Create new Post
-  router.post("/", async (req: Request, res: Response) => {
+  router.post("/", requireAuth, async (req: Request, res: Response) => {
     try {
+      const authUserId = req.auth!.userId;
       let { 
         animalId, animalName, animalUsername, animalAvatar, 
         caption, videoUrl, imageUrl, tags, audioUrl, audioName,
@@ -121,12 +130,12 @@ export function createFeedRouter(io: Server) {
 
       const hostUrl = `${req.protocol}://${req.get("host")}`;
 
-      // If media is base64, try Cloudinary with 2.5s timeout, then fall back to local disk
+      // If media is base64, try Cloudinary with 20s timeout, then fall back to local disk
       if (videoUrl && videoUrl.startsWith("data:")) {
         try {
           const up = await Promise.race([
             uploadUrlOrBase64ToCloudinary(videoUrl, "animaltok/posts", "video"),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Cloudinary timeout")), 2500))
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Cloudinary timeout")), 20000))
           ]);
           videoUrl = up.secure_url;
           if (!imageUrl) imageUrl = up.secure_url;
@@ -142,7 +151,7 @@ export function createFeedRouter(io: Server) {
         try {
           const up = await Promise.race([
             uploadUrlOrBase64ToCloudinary(imageUrl, "animaltok/posts", "image"),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Cloudinary timeout")), 2500))
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Cloudinary timeout")), 15000))
           ]);
           imageUrl = up.secure_url;
         } catch (err) {
@@ -155,32 +164,32 @@ export function createFeedRouter(io: Server) {
       let animal = db.animals[animalId || ""];
       if (!animal && animalName) {
         animal = Object.values(db.animals).find(
-          (a) => a.name.toLowerCase() === animalName.toLowerCase()
+          (a) => a.handlerId === authUserId && a.name.toLowerCase() === animalName.toLowerCase()
         );
       }
       if (!animal) {
+        const authUser = db.users?.[authUserId];
         const newAnimalId = animalId || `a_${Date.now()}`;
         animal = {
           id: newAnimalId,
-          name: animalName || "Pet",
-          username: animalUsername || `@${(animalName || "pet").toLowerCase().replace(/\s+/g, "")}.pet`,
-          avatar: animalAvatar || "🐾",
+          name: animalName || authUser?.name || "Pet",
+          username: animalUsername || authUser?.username || `@${(animalName || "pet").toLowerCase().replace(/\s+/g, "")}.pet`,
+          avatar: animalAvatar || authUser?.avatar || "🐾",
           coverImage: "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?w=800&auto=format&fit=crop&q=80",
           photos: imageUrl ? [imageUrl] : [],
           breed: "Pet",
           age: "1 yr",
           location: "Global",
           bio: "",
-          handlerId: "u_1",
-          handlerName: "Handler",
+          handlerId: authUserId,
+          handlerName: authUser?.name || "Handler",
           followersCount: 0,
           followingCount: 0,
           isVerified: true,
           createdAt: new Date().toISOString(),
         };
         db.animals[newAnimalId] = animal;
-      } else if (animalName) {
-        // Sync any updated pet details
+      } else if (animalName && (animal.handlerId === authUserId || req.auth!.isAdmin)) {
         animal.name = animalName;
         if (animalUsername) animal.username = animalUsername;
         if (animalAvatar) animal.avatar = animalAvatar;
@@ -243,32 +252,18 @@ export function createFeedRouter(io: Server) {
   };
 
   // Toggle Like on Post
-  router.post("/:postId/like", async (req: Request, res: Response) => {
+  router.post("/:postId/like", requireAuth, async (req: Request, res: Response) => {
     const rawId = String(req.params.postId);
-    const { userId } = req.body;
+    const userId = req.auth!.userId;
 
     try {
       const db = await getDb();
       const match = findPostAndKey(db, rawId);
-      let post = match?.post;
-      let postId = match?.key || rawId;
+      const post = match?.post;
+      const postId = match?.key || rawId;
 
       if (!post) {
-        post = {
-          id: rawId,
-          animalId: "1",
-          animalName: "Pet",
-          videoUrl: "",
-          imageUrl: "",
-          caption: "Animandler Pet Post",
-          likesCount: 0,
-          commentsCount: 0,
-          sharesCount: 0,
-          tags: ["AnimalTok"],
-          createdAt: new Date().toISOString(),
-        };
-        db.posts[rawId] = post;
-        postId = rawId;
+        return res.status(404).json({ error: "Post not found" });
       }
 
       const likeKey = `${userId || 'guest'}_${postId}`;
@@ -312,32 +307,18 @@ export function createFeedRouter(io: Server) {
   });
 
   // Add Comment to Post
-  router.post("/:postId/comment", async (req: Request, res: Response) => {
+  router.post("/:postId/comment", requireAuth, async (req: Request, res: Response) => {
     const rawId = String(req.params.postId);
     const { user, avatar, text } = req.body;
 
     try {
       const db = await getDb();
       const match = findPostAndKey(db, rawId);
-      let post = match?.post;
-      let postId = match?.key || rawId;
+      const post = match?.post;
+      const postId = match?.key || rawId;
 
       if (!post) {
-        post = {
-          id: rawId,
-          animalId: "1",
-          animalName: "Pet",
-          videoUrl: "",
-          imageUrl: "",
-          caption: "Animandler Pet Post",
-          likesCount: 0,
-          commentsCount: 0,
-          sharesCount: 0,
-          tags: ["AnimalTok"],
-          createdAt: new Date().toISOString(),
-        };
-        db.posts[rawId] = post;
-        postId = rawId;
+        return res.status(404).json({ error: "Post not found" });
       }
 
       if (!db.comments[postId]) db.comments[postId] = [];
@@ -395,12 +376,23 @@ export function createFeedRouter(io: Server) {
   });
 
   // Delete Post
-  router.delete("/:postId", async (req: Request, res: Response) => {
+  router.delete("/:postId", requireAuth, async (req: Request, res: Response) => {
     const rawId = String(req.params.postId);
     try {
       const db = await getDb();
       const match = findPostAndKey(db, rawId);
+      const post = match?.post;
       const postId = match?.key || rawId;
+
+      if (post && !req.auth!.isAdmin) {
+        const ownerAnimal = post.animalId ? db.animals?.[post.animalId] : undefined;
+        const isOwner =
+          post.animalId === req.auth!.userId ||
+          ownerAnimal?.handlerId === req.auth!.userId;
+        if (!isOwner) {
+          return res.status(403).json({ error: "Not authorized to delete this post" });
+        }
+      }
 
       delete db.posts[postId];
       delete db.posts[rawId];
@@ -411,10 +403,8 @@ export function createFeedRouter(io: Server) {
       io.emit("post_deleted", { postId: rawId });
       io.emit("post_deleted", { postId });
 
+      await deleteRowFromDb("posts", postId);
       res.json({ success: true, message: "Post deleted successfully" });
-
-      // Persist deletion
-      saveDb(db).catch((e) => console.error("Async saveDb error on delete post:", e));
     } catch (err) {
       res.status(500).json({ error: "Failed to delete post" });
     }

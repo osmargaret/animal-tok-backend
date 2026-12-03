@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { getDb, saveDb } from "../db";
 import { EventItem } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
+import { requireAuth } from "../middleware/auth";
 
 export const eventsRouter = Router();
 
@@ -21,8 +22,9 @@ eventsRouter.get("/", async (req: Request, res: Response) => {
 });
 
 // Create new Event (Free or Paid)
-eventsRouter.post("/", async (req: Request, res: Response): Promise<any> => {
+eventsRouter.post("/", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
+    const authUserId = req.auth!.userId;
     let {
       title,
       date,
@@ -55,11 +57,11 @@ eventsRouter.post("/", async (req: Request, res: Response): Promise<any> => {
       }
     }
 
-    const resolvedHandlerId =
-      organizerId && db.animals?.[organizerId]?.handlerId
-        ? db.animals[organizerId].handlerId
-        : organizerId;
-    const user = db.users[resolvedHandlerId || "u_1"];
+    let resolvedOrganizerId = authUserId;
+    if (organizerId && (organizerId === authUserId || db.animals?.[organizerId]?.handlerId === authUserId)) {
+      resolvedOrganizerId = organizerId;
+    }
+    const user = db.users[authUserId];
     const eventId = `evt_${Date.now()}`;
 
     const numericPrice = typeof ticketPrice === "number"
@@ -77,7 +79,7 @@ eventsRouter.post("/", async (req: Request, res: Response): Promise<any> => {
       category: category || "Meetup",
       petType: petType || "all",
       description: description || "Join us for a friendly pet community gathering!",
-      organizerId: organizerId || (user ? user.id : "u_1"),
+      organizerId: resolvedOrganizerId,
       organizerName: organizerName || (user ? user.name : "Animandler Host"),
       isAttending: true,
       isPaid: Boolean(isPaid && numericPrice > 0),
@@ -99,7 +101,7 @@ eventsRouter.post("/", async (req: Request, res: Response): Promise<any> => {
 });
 
 // Toggle RSVP for Event
-eventsRouter.post("/:id/rsvp", async (req: Request, res: Response) => {
+eventsRouter.post("/:id/rsvp", requireAuth, async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
     const db = await getDb();
@@ -123,13 +125,19 @@ eventsRouter.post("/:id/rsvp", async (req: Request, res: Response) => {
 });
 
 // Cancel Event
-eventsRouter.post("/:id/cancel", async (req: Request, res: Response): Promise<any> => {
+eventsRouter.post("/:id/cancel", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
     const id = String(req.params.id);
     const db = await getDb();
     const event = db.events[id];
 
     if (!event) return res.status(404).json({ error: "Event not found" });
+    const ownerAnimal = event.organizerId ? db.animals?.[event.organizerId] : undefined;
+    const isOwner =
+      event.organizerId === req.auth!.userId ||
+      ownerAnimal?.handlerId === req.auth!.userId ||
+      req.auth!.isAdmin;
+    if (!isOwner) return res.status(403).json({ error: "Not authorized to cancel this event" });
 
     event.status = "cancelled";
 
@@ -146,13 +154,19 @@ eventsRouter.post("/:id/cancel", async (req: Request, res: Response): Promise<an
 });
 
 // Complete Event
-eventsRouter.post("/:id/complete", async (req: Request, res: Response): Promise<any> => {
+eventsRouter.post("/:id/complete", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
     const id = String(req.params.id);
     const db = await getDb();
     const event = db.events[id];
 
     if (!event) return res.status(404).json({ error: "Event not found" });
+    const ownerAnimal = event.organizerId ? db.animals?.[event.organizerId] : undefined;
+    const isOwner =
+      event.organizerId === req.auth!.userId ||
+      ownerAnimal?.handlerId === req.auth!.userId ||
+      req.auth!.isAdmin;
+    if (!isOwner) return res.status(403).json({ error: "Not authorized to complete this event" });
 
     event.status = "completed";
 

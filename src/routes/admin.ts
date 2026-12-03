@@ -1,8 +1,104 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import bcrypt from "bcryptjs";
+import { deleteRowFromDb, ensureReady, getDb, saveDb } from "../db";
+import { query } from "../db/postgres";
 import { AuditLog } from "../types";
+import { requireAdmin, signAdminToken } from "../middleware/auth";
 
 export const adminRouter = Router();
+
+async function ensureEnvSeededAdmin() {
+  await ensureReady();
+  const { rows } = await query("SELECT COUNT(*) as count FROM admin_accounts");
+  const count = Number(rows[0]?.count || 0);
+  if (count === 0 && process.env.ADMIN_PASSWORD?.trim()) {
+    const email = (process.env.ADMIN_EMAIL || "admin@animandler.com").trim().toLowerCase();
+    const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD.trim(), 12);
+    await query(
+      `INSERT INTO admin_accounts (id, name, email, password_hash, role)
+       VALUES ($1, $2, $3, $4, 'Super Admin')
+       ON CONFLICT (email) DO NOTHING`,
+      [`adm_${Date.now()}`, "System Admin", email, hash]
+    );
+    return 1;
+  }
+  return count;
+}
+
+// Check whether initial admin setup is needed
+adminRouter.get("/auth/status", async (_req: Request, res: Response) => {
+  try {
+    const count = await ensureEnvSeededAdmin();
+    res.json({ needsSetup: count === 0 });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to check admin setup status" });
+  }
+});
+
+// One-time initial Super Admin creation (only works when 0 admin accounts exist)
+adminRouter.post("/auth/setup", async (req: Request, res: Response) => {
+  try {
+    const count = await ensureEnvSeededAdmin();
+    if (count > 0) {
+      return res.status(403).json({ error: "Admin account is already initialized. Please sign in." });
+    }
+    const { name, email, password } = req.body;
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanName = String(name || "System Admin").trim() || "System Admin";
+    const rawPass = String(password || "");
+    if (!cleanEmail || !cleanEmail.includes("@") || rawPass.length < 8) {
+      return res.status(400).json({ error: "Valid email and password (at least 8 characters) are required." });
+    }
+    const adminId = `adm_${Date.now()}`;
+    const hash = await bcrypt.hash(rawPass, 12);
+    await query(
+      `INSERT INTO admin_accounts (id, name, email, password_hash, role) VALUES ($1, $2, $3, $4, 'Super Admin')`,
+      [adminId, cleanName, cleanEmail, hash]
+    );
+    const token = signAdminToken(adminId, cleanEmail, "Super Admin");
+    res.status(201).json({ token, admin: { id: adminId, name: cleanName, email: cleanEmail, role: "Super Admin" } });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to setup admin account" });
+  }
+});
+
+// Admin Login
+adminRouter.post("/auth/login", async (req: Request, res: Response) => {
+  try {
+    await ensureEnvSeededAdmin();
+    const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
+    const rawPass = String(req.body?.password || "");
+    if (!cleanEmail || !rawPass) {
+      return res.status(400).json({ error: "Email and password are required." });
+    }
+
+    const { rows } = await query("SELECT * FROM admin_accounts WHERE LOWER(email) = $1 LIMIT 1", [cleanEmail]);
+    if (rows.length > 0) {
+      const adm = rows[0];
+      const ok = await bcrypt.compare(rawPass, adm.password_hash);
+      if (!ok) return res.status(401).json({ error: "Invalid admin credentials." });
+      const token = signAdminToken(adm.id, adm.email, adm.role || "Super Admin");
+      return res.json({ token, admin: { id: adm.id, name: adm.name, email: adm.email, role: adm.role } });
+    }
+
+    // Fallback: allow a user in users table with role === 'admin'
+    const db = await getDb();
+    const userAdmin = Object.values(db.users || {}).find(
+      (u) => u.role === "admin" && (u.email || "").toLowerCase() === cleanEmail
+    );
+    if (userAdmin?.passwordHash && (await bcrypt.compare(rawPass, userAdmin.passwordHash))) {
+      const token = signAdminToken(userAdmin.id, userAdmin.email, "Super Admin");
+      return res.json({ token, admin: { id: userAdmin.id, name: userAdmin.name, email: userAdmin.email, role: "Super Admin" } });
+    }
+
+    return res.status(401).json({ error: "Invalid admin credentials." });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Admin login failed" });
+  }
+});
+
+// Require admin JWT for all management routes below
+adminRouter.use(requireAdmin);
 
 // Helper to log admin actions
 async function addAuditLog(adminName: string, action: string, details: string) {
@@ -31,13 +127,25 @@ adminRouter.get("/dashboard", async (req: Request, res: Response) => {
     const db = await getDb();
 
     const animalsList = Object.values(db.animals);
-    const usersList = Object.values(db.users);
+    const usersList = Object.values(db.users).map(({ passwordHash: _ph, ...safeUser }: any) => safeUser);
     const postsList = Object.values(db.posts);
     const productsList = Object.values(db.products);
     const servicesList = Object.values(db.services);
     const eventsList = Object.values(db.events);
     const reportsList = db.reports ? Object.values(db.reports) : [];
     const auditLogsList = db.auditLogs || [];
+    const teamRes = await query("SELECT * FROM team_members ORDER BY invited_at DESC").catch(() => ({ rows: [] as any[] }));
+    const teamMembers =
+      teamRes.rows.length > 0
+        ? teamRes.rows.map((m: any) => ({
+            id: m.id,
+            name: m.name,
+            email: m.email,
+            role: m.role,
+            status: m.status,
+            invitedAt: m.invited_at,
+          }))
+        : initialTeamMembers;
 
     const totalFollows = Object.keys(db.follows).length;
     const totalLikes = Object.keys(db.likes).length;
@@ -75,7 +183,7 @@ adminRouter.get("/dashboard", async (req: Request, res: Response) => {
       auditLogs: auditLogsList,
       ads: adsList,
       sounds: soundsList,
-      teamMembers: (db as any).teamMembers || initialTeamMembers
+      teamMembers
     });
   } catch (err) {
     res.status(500).json({ error: "Failed to fetch admin dashboard stats" });
@@ -88,24 +196,32 @@ adminRouter.post("/team/invite", async (req: Request, res: Response) => {
     const { email, role, name } = req.body;
     if (!email || !role) return res.status(400).json({ error: "Email and role are required." });
 
-    const db = await getDb() as any;
-    if (!db.teamMembers) db.teamMembers = [...initialTeamMembers];
-
     const newMember = {
       id: `team_${Date.now()}`,
       name: name || email.split('@')[0],
-      email,
+      email: String(email).trim(),
       role: role === 'admin' ? 'Admin' : 'Moderator',
       status: 'pending',
       invitedAt: new Date().toISOString().split('T')[0]
     };
 
-    db.teamMembers.push(newMember);
-    await saveDb(db);
+    await query(
+      `INSERT INTO team_members (id, name, email, role, status, invited_at) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [newMember.id, newMember.name, newMember.email, newMember.role, newMember.status, newMember.invitedAt]
+    );
+    const { rows } = await query("SELECT * FROM team_members ORDER BY invited_at DESC");
+    const teamMembers = rows.map((m: any) => ({
+      id: m.id,
+      name: m.name,
+      email: m.email,
+      role: m.role,
+      status: m.status,
+      invitedAt: m.invited_at,
+    }));
 
-    await addAuditLog("System Admin", `Invited ${newMember.role}`, `Sent invitation to ${email}`);
+    await addAuditLog(req.auth?.email || "System Admin", `Invited ${newMember.role}`, `Sent invitation to ${email}`);
 
-    res.status(201).json({ success: true, member: newMember, teamMembers: db.teamMembers });
+    res.status(201).json({ success: true, member: newMember, teamMembers });
   } catch (err) {
     res.status(500).json({ error: "Failed to send invitation" });
   }
@@ -114,10 +230,33 @@ adminRouter.post("/team/invite", async (req: Request, res: Response) => {
 // Update Admin Profile & Credentials
 adminRouter.post("/profile/update", async (req: Request, res: Response) => {
   try {
-    const { email, name, newPassword } = req.body;
-    const db = await getDb();
+    const { email, name, currentPassword, newPassword } = req.body;
+    const adminId = req.auth!.userId;
+    const { rows } = await query("SELECT * FROM admin_accounts WHERE id = $1 LIMIT 1", [adminId]);
 
-    await addAuditLog("System Admin", "Updated Profile Settings", `Updated admin email/password credentials`);
+    if (rows.length > 0) {
+      const adm = rows[0];
+      if (newPassword) {
+        if (!currentPassword || !(await bcrypt.compare(String(currentPassword), adm.password_hash))) {
+          return res.status(400).json({ error: "Current password is incorrect." });
+        }
+        if (String(newPassword).length < 8) {
+          return res.status(400).json({ error: "New password must be at least 8 characters." });
+        }
+        const nextHash = await bcrypt.hash(String(newPassword), 12);
+        await query(
+          `UPDATE admin_accounts SET email = $1, name = $2, password_hash = $3, updated_at = NOW() WHERE id = $4`,
+          [String(email || adm.email).trim().toLowerCase(), String(name || adm.name).trim(), nextHash, adminId]
+        );
+      } else {
+        await query(
+          `UPDATE admin_accounts SET email = $1, name = $2, updated_at = NOW() WHERE id = $3`,
+          [String(email || adm.email).trim().toLowerCase(), String(name || adm.name).trim(), adminId]
+        );
+      }
+    }
+
+    await addAuditLog(req.auth?.email || "System Admin", "Updated Profile Settings", `Updated admin profile credentials`);
 
     res.json({ success: true, message: "Admin profile credentials updated successfully.", email, name });
   } catch (err) {
@@ -154,7 +293,7 @@ adminRouter.delete("/posts/:id", async (req: Request, res: Response) => {
 
     delete db.posts[id];
     delete db.comments[id];
-    await saveDb(db);
+    await deleteRowFromDb("posts", id);
 
     await addAuditLog("System Admin", "Deleted Post", `Removed post ${id} by ${post.animalUsername}`);
 
@@ -291,7 +430,7 @@ adminRouter.delete("/products/:id", async (req: Request, res: Response) => {
 
     const title = db.products[id].title;
     delete db.products[id];
-    await saveDb(db);
+    await deleteRowFromDb("products", id);
 
     await addAuditLog("System Admin", "Deleted Marketplace Product", `Removed "${title}"`);
     res.json({ success: true, message: "Product deleted" });
@@ -345,7 +484,7 @@ adminRouter.delete("/services/:id", async (req: Request, res: Response) => {
 
     const title = db.services[id].title;
     delete db.services[id];
-    await saveDb(db);
+    await deleteRowFromDb("services", id);
 
     await addAuditLog("System Admin", "Deleted Pet Care Service", `Removed "${title}"`);
     res.json({ success: true, message: "Service deleted" });
@@ -465,7 +604,7 @@ adminRouter.delete("/events/:id", async (req: Request, res: Response) => {
 
     const title = db.events[id].title;
     delete db.events[id];
-    await saveDb(db);
+    await deleteRowFromDb("events", id);
 
     await addAuditLog("System Admin", "Deleted Event", `Removed "${title}"`);
     res.json({ success: true, message: "Event deleted" });
@@ -662,7 +801,7 @@ adminRouter.delete("/ads/:id", async (req: Request, res: Response) => {
 
     const title = db.ads[id].title;
     delete db.ads[id];
-    await saveDb(db);
+    await deleteRowFromDb("ads", id);
 
     await addAuditLog("System Admin", `Deleted Ad Campaign`, `Removed "${title}"`);
     res.json({ success: true, message: "Ad deleted" });
@@ -731,7 +870,7 @@ adminRouter.delete("/sounds/:id", async (req: Request, res: Response) => {
 
     const track = db.sounds[id].title;
     delete db.sounds[id];
-    await saveDb(db);
+    await deleteRowFromDb("sounds", id);
 
     await addAuditLog("System Admin", `Removed Sound`, `Deleted track "${track}"`);
     res.json({ success: true, message: "Sound removed" });

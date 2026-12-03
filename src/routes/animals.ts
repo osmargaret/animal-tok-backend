@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { getDb, saveDb } from "../db";
 import { Server } from "socket.io";
+import { requireAuth } from "../middleware/auth";
 
 export function createAnimalsRouter(io: Server) {
   const router = Router();
@@ -72,8 +73,9 @@ export function createAnimalsRouter(io: Server) {
 
   // Toggle Follow / Unfollow
   const handleToggleFollow = async (req: Request, res: Response) => {
-    const { animalId, userId } = req.body;
-    if (!animalId || !userId) return res.status(400).json({ error: "animalId and userId are required" });
+    const { animalId } = req.body;
+    const userId = req.auth!.userId;
+    if (!animalId) return res.status(400).json({ error: "animalId is required" });
 
     try {
       const db = await getDb();
@@ -138,15 +140,17 @@ export function createAnimalsRouter(io: Server) {
       res.status(500).json({ error: "Failed to toggle follow state" });
     }
   };
-  router.post("/follow", handleToggleFollow);
-  router.post("/", handleToggleFollow);
+  router.post("/follow", requireAuth, handleToggleFollow);
+  router.post("/", requireAuth, handleToggleFollow);
 
   // Create new pet / animal profile
-  router.post("/create", async (req: Request, res: Response): Promise<any> => {
+  router.post("/create", requireAuth, async (req: Request, res: Response): Promise<any> => {
     try {
-      const { name, username, bio, breed, age, location, avatar, coverImage, photos, handlerId, handlerName } = req.body;
+      const handlerId = req.auth!.userId;
+      const { name, username, bio, breed, age, location, avatar, coverImage, photos, handlerName } = req.body;
       if (!name) return res.status(400).json({ error: "Animal name is required" });
       const db = await getDb();
+      const handlerUser = db.users?.[handlerId];
       const id = `a_${Date.now()}`;
       const newAnimal = {
         id,
@@ -158,8 +162,8 @@ export function createAnimalsRouter(io: Server) {
         age: age || "1 yr",
         location: location || "Global",
         bio: bio || "",
-        handlerId: handlerId || "u_1",
-        handlerName: handlerName || "Handler",
+        handlerId,
+        handlerName: handlerName || handlerUser?.name || "Handler",
         followersCount: 0,
         followingCount: 0,
         photos: (photos && photos.length > 0) ? photos : (avatar && avatar.startsWith("http") ? [avatar] : ["https://images.unsplash.com/photo-1548199973-03cce0bbc87b?w=500&auto=format&fit=crop&q=80"]),
@@ -167,6 +171,10 @@ export function createAnimalsRouter(io: Server) {
         createdAt: new Date().toISOString()
       };
       db.animals[id] = newAnimal;
+      if (handlerUser) {
+        if (!Array.isArray(handlerUser.animals)) handlerUser.animals = [];
+        if (!handlerUser.animals.includes(id)) handlerUser.animals.push(id);
+      }
       await saveDb(db);
       io.emit("animal_created", newAnimal);
       return res.json(newAnimal);
@@ -176,12 +184,15 @@ export function createAnimalsRouter(io: Server) {
   });
 
   // Update animal profile (photos, avatar, coverImage, bio, etc.)
-  router.put("/:id", async (req: Request, res: Response): Promise<any> => {
+  router.put("/:id", requireAuth, async (req: Request, res: Response): Promise<any> => {
     try {
       const id = String(req.params.id);
       const db = await getDb();
       const animal = db.animals[id];
       if (!animal) return res.status(404).json({ error: "Animal profile not found" });
+      if (animal.handlerId !== req.auth!.userId && !req.auth!.isAdmin) {
+        return res.status(403).json({ error: "Not authorized to update this animal profile" });
+      }
 
       const { name, username, bio, breed, age, location, avatar, coverImage, photos } = req.body;
       if (name) animal.name = name;

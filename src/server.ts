@@ -20,15 +20,18 @@ import { uploadRouter } from "./routes/upload";
 import { paymentsRouter } from "./routes/payments";
 import { adsRouter, soundsRouter } from "./routes/ads";
 import { searchRouter } from "./routes/search";
+import { verifyAuthToken } from "./middleware/auth";
 
 dotenv.config();
 
 const app = express();
+app.set("trust proxy", 1);
+
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
     origin: "*",
-    methods: ["GET", "POST", "PUT", "DELETE"]
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"]
   }
 });
 
@@ -64,19 +67,25 @@ if (!fs.existsSync(uploadsDir)) {
 }
 app.use("/uploads", express.static(uploadsDir));
 
-// Initialize Database on launch
-getDb().then(() => {
-  console.log("⚡ Database initialized successfully.");
+// Real-Time Socket.IO Handlers with JWT room gating
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token || socket.handshake.query?.token;
+  const authPayload = verifyAuthToken(typeof token === "string" ? token : undefined);
+  if (authPayload) {
+    socket.data.userId = authPayload.userId;
+    socket.data.role = authPayload.role;
+    socket.data.isAdmin = Boolean(authPayload.isAdmin);
+  }
+  next();
 });
 
-// Real-Time Socket.IO Handlers
 io.on("connection", (socket) => {
-  console.log(`🔌 Client connected: ${socket.id}`);
-
   // Room subscriptions
   socket.on("join_user", (userId: string) => {
-    socket.join(`user_${userId}`);
-    console.log(`Socket ${socket.id} joined user_${userId}`);
+    if (!userId) return;
+    if (socket.data.userId === userId || socket.data.isAdmin) {
+      socket.join(`user_${userId}`);
+    }
   });
 
   socket.on("leave_user", (userId: string) => {
@@ -84,22 +93,22 @@ io.on("connection", (socket) => {
   });
 
   socket.on("join_profile", (profileId: string) => {
-    socket.join(`profile_${profileId}`);
-    console.log(`Socket ${socket.id} joined profile_${profileId}`);
+    if (profileId) {
+      socket.join(`profile_${profileId}`);
+    }
   });
 
   socket.on("join_thread", (threadId: string) => {
-    socket.join(`thread_${threadId}`);
-    console.log(`Socket ${socket.id} joined thread_${threadId}`);
+    if (threadId && socket.data.userId) {
+      socket.join(`thread_${threadId}`);
+    }
   });
 
   socket.on("leave_thread", (threadId: string) => {
     socket.leave(`thread_${threadId}`);
   });
 
-  socket.on("disconnect", () => {
-    console.log(`🔌 Client disconnected: ${socket.id}`);
-  });
+  socket.on("disconnect", () => {});
 });
 
 // Health Check Endpoint
@@ -131,6 +140,17 @@ app.use("/api/payments", paymentsRouter);
 app.use("/api/search", searchRouter);
 
 const PORT = process.env.PORT || 5000;
-server.listen(PORT, () => {
-  console.log(`🚀 AnimalTok Server listening on port ${PORT}`);
-});
+
+async function startServer() {
+  try {
+    await getDb();
+    console.log("⚡ Database initialized successfully.");
+  } catch (err) {
+    console.error("⚠️ Database warm-up warning:", err);
+  }
+  server.listen(PORT, () => {
+    console.log(`🚀 AnimalTok Server listening on port ${PORT}`);
+  });
+}
+
+startServer();

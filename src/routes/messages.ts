@@ -1,19 +1,17 @@
 import { Router, Request, Response } from "express";
-import { getDb, saveDb } from "../db";
+import { getDb, saveDb, upsertMessageInDb } from "../db";
 import { Server } from "socket.io";
 import { MessageItem, NotificationItem } from "../types";
 import { sendExpoPushNotification } from "../lib/pushNotifications";
+import { requireAuth } from "../middleware/auth";
 
 export function createMessagesRouter(io: Server) {
   const router = Router();
 
-  // Get conversation inbox / threads list for a user
-  router.get("/threads", async (req: Request, res: Response) => {
+  // Get conversation inbox / threads list for authenticated user
+  router.get("/threads", requireAuth, async (req: Request, res: Response) => {
     try {
-      const userId = req.query.userId as string;
-      if (!userId || userId === "null" || userId === "undefined") {
-        return res.json([]);
-      }
+      const userId = req.auth!.userId;
       const db = await getDb();
 
       // Gather all threads where the user has participated or is the recipient
@@ -157,12 +155,23 @@ export function createMessagesRouter(io: Server) {
     }
   });
 
-  // Get chat thread messages
-  router.get("/:threadId", async (req: Request, res: Response) => {
+  // Get chat thread messages (participant or admin only)
+  router.get("/:threadId", requireAuth, async (req: Request, res: Response) => {
     try {
       const threadId = String(req.params.threadId);
+      const userId = req.auth!.userId;
       const db = await getDb();
       const messages = db.messages[threadId] || [];
+      if (messages.length > 0 && !req.auth!.isAdmin) {
+        const meta = db.threadMeta?.[threadId];
+        const isAllowed =
+          threadId.includes(userId) ||
+          meta?.recipientId === userId ||
+          messages.some((m) => m.senderId === userId || m.recipientId === userId);
+        if (!isAllowed) {
+          return res.status(403).json({ error: "Not authorized to view this conversation." });
+        }
+      }
       res.json(messages);
     } catch (err) {
       res.status(500).json({ error: "Failed to fetch thread messages" });
@@ -170,11 +179,11 @@ export function createMessagesRouter(io: Server) {
   });
 
   // Send message to thread
-  router.post("/send", async (req: Request, res: Response) => {
+  router.post("/send", requireAuth, async (req: Request, res: Response) => {
     try {
+      const senderId = req.auth!.userId;
       const {
         threadId,
-        senderId,
         recipientId,
         text,
         senderName,
@@ -186,8 +195,8 @@ export function createMessagesRouter(io: Server) {
       } = req.body;
       const db = await getDb();
 
-      if (!threadId || !text || !senderId) {
-        return res.status(400).json({ error: "threadId, senderId and text are required" });
+      if (!threadId || !text) {
+        return res.status(400).json({ error: "threadId and text are required" });
       }
 
       // Resolve creator user account even if an animal profile ID or event/service reference was passed
@@ -297,13 +306,16 @@ export function createMessagesRouter(io: Server) {
         }
       }
 
-      // Legacy fallback emit
-      io.emit("message_received", newMessage);
-
       res.status(201).json(newMessage);
 
-      // Persist to database in background
-      saveDb(db).catch((e) => console.error("Async saveDb error on message:", e));
+      // Persist message & metadata to PostgreSQL
+      upsertMessageInDb(newMessage, db.threadMeta?.[threadId])
+        .then(() => {
+          if (notif) {
+            return saveDb(db);
+          }
+        })
+        .catch((e) => console.error("Async DB error on message:", e));
     } catch (err) {
       console.error("Failed to send message:", err);
       res.status(500).json({ error: "Failed to send message" });

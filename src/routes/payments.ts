@@ -3,13 +3,19 @@ import crypto from "crypto";
 import { query } from "../db/postgres";
 import { getDb, saveDb } from "../db";
 import { SavedPaymentCard } from "../types";
+import { requireAuth } from "../middleware/auth";
 
 export const paymentsRouter = Router();
 
-const PAYSTACK_SECRET =
+const PAYSTACK_SECRET = (
   process.env.PAYSTACK_SECRET ||
   process.env.PAYSTACK_SECRET_KEY ||
-  "sk_test_30c5651e1fa89e38d79ab5768016cda82caecdea";
+  ""
+).trim();
+
+if (!PAYSTACK_SECRET) {
+  console.warn("⚠️ PAYSTACK_SECRET is not set. Card linking & payments are disabled until configured.");
+}
 
 const USD_TO_NGN_RATE = Number(process.env.USD_TO_NGN_RATE || 1600);
 
@@ -154,6 +160,9 @@ export async function chargeSavedCardForAd(params: {
   reason: string;
 }): Promise<{ ok: boolean; reference?: string; chargedAmount?: number; chargedCurrency?: string; error?: string }> {
   const { userId, adId, adTitle, amount, currency, paymentMethodId, reason } = params;
+  if (!PAYSTACK_SECRET) {
+    return { ok: false, error: "Paystack payment gateway is not configured." };
+  }
   const card = await getCardForBilling(userId, paymentMethodId);
   if (!card) {
     return { ok: false, error: "No saved payment card found." };
@@ -248,13 +257,12 @@ export async function chargeSavedCardForAd(params: {
 }
 
 /**
- * List saved Paystack payment cards for a user
- * GET /api/payments/cards?userId=...
+ * List saved Paystack payment cards for the authenticated user
+ * GET /api/payments/cards
  */
-paymentsRouter.get("/cards", async (req: Request, res: Response) => {
+paymentsRouter.get("/cards", requireAuth, async (req: Request, res: Response) => {
   try {
-    const userId = String(req.query.userId || "").trim();
-    if (!userId) return res.json([]);
+    const userId = req.auth!.userId;
     const cards = await getUserCards(userId);
     res.json(cards.map(sanitizeCard));
   } catch (err: any) {
@@ -263,14 +271,20 @@ paymentsRouter.get("/cards", async (req: Request, res: Response) => {
 });
 
 /**
- * Initialize a Paystack Card-Only Checkout to tokenize & save the user's card
+ * Initialize a Paystack Card-Only Checkout to tokenize & save the authenticated user's card
  * POST /api/payments/cards/initialize
  */
-paymentsRouter.post("/cards/initialize", async (req: Request, res: Response) => {
+paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: Response) => {
   try {
-    const { userId, email, countryCode, callback_url } = req.body;
-    if (!userId || !email) {
-      return res.status(400).json({ status: false, error: "userId and email are required to add a card." });
+    if (!PAYSTACK_SECRET) {
+      return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
+    }
+    const userId = req.auth!.userId;
+    const db = await getDb();
+    const email = String(req.body?.email || db.users?.[userId]?.email || "").trim();
+    const { countryCode, callback_url } = req.body;
+    if (!email) {
+      return res.status(400).json({ status: false, error: "Billing email is required to add a card." });
     }
 
     const billing = resolveCountryBilling(countryCode);
@@ -329,12 +343,15 @@ paymentsRouter.post("/cards/initialize", async (req: Request, res: Response) => 
 
 /**
  * Verify a completed Paystack card-link transaction and persist reusable card authorization
- * GET /api/payments/cards/verify/:reference?userId=...&countryCode=...
+ * GET /api/payments/cards/verify/:reference
  */
-paymentsRouter.get("/cards/verify/:reference", async (req: Request, res: Response) => {
+paymentsRouter.get("/cards/verify/:reference", requireAuth, async (req: Request, res: Response) => {
   try {
+    if (!PAYSTACK_SECRET) {
+      return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
+    }
     const reference = String(req.params.reference || "").trim();
-    const userId = String(req.query.userId || "").trim();
+    const userId = req.auth!.userId;
     const countryCode = String(req.query.countryCode || "").trim();
 
     if (!reference) {
@@ -353,7 +370,12 @@ paymentsRouter.get("/cards/verify/:reference", async (req: Request, res: Respons
       });
     }
 
-    const saved = await saveVerifiedPaystackCard(psData.data, userId || undefined, countryCode || undefined);
+    const txUserId = psData?.data?.metadata?.userId;
+    if (txUserId && String(txUserId) !== userId) {
+      return res.status(403).json({ status: false, error: "This card transaction belongs to another user." });
+    }
+
+    const saved = await saveVerifiedPaystackCard(psData.data, userId, countryCode || undefined);
     if (!saved) {
       return res.status(400).json({
         status: false,
@@ -368,15 +390,15 @@ paymentsRouter.get("/cards/verify/:reference", async (req: Request, res: Respons
 });
 
 /**
- * Delete a saved card
- * DELETE /api/payments/cards/:id?userId=...
+ * Delete a saved card for the authenticated user
+ * DELETE /api/payments/cards/:id
  */
-paymentsRouter.delete("/cards/:id", async (req: Request, res: Response) => {
+paymentsRouter.delete("/cards/:id", requireAuth, async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id || "");
-    const userId = String(req.query.userId || "").trim();
-    if (!id || !userId) {
-      return res.status(400).json({ error: "Card id and userId are required" });
+    const userId = req.auth!.userId;
+    if (!id) {
+      return res.status(400).json({ error: "Card id is required" });
     }
     await query("DELETE FROM payment_cards WHERE id = $1 AND user_id = $2", [id, userId]);
     res.json({ success: true });
@@ -389,8 +411,11 @@ paymentsRouter.delete("/cards/:id", async (req: Request, res: Response) => {
  * Initialize a Paystack payment session
  * POST /api/payments/initialize
  */
-paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
+paymentsRouter.post("/initialize", requireAuth, async (req: Request, res: Response) => {
   try {
+    if (!PAYSTACK_SECRET) {
+      return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
+    }
     const { email, amount, currency, metadata, callback_url } = req.body;
 
     if (!email || !amount) {
@@ -400,12 +425,17 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
       });
     }
 
-    const subunitAmount = Math.round(Number(amount) * 100);
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ status: false, error: "Valid payment amount is required." });
+    }
+
+    const subunitAmount = Math.round(numericAmount * 100);
 
     const payload: Record<string, any> = {
       email,
       amount: subunitAmount,
-      metadata: metadata || {},
+      metadata: { ...(metadata || {}), customerId: req.auth!.userId },
     };
 
     if (currency) payload.currency = currency;
@@ -423,8 +453,10 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
     const data = await paystackRes.json();
 
     if (!paystackRes.ok || !data.status) {
-      if (payload.currency) {
-        delete payload.currency;
+      if (payload.currency === "USD") {
+        // Convert USD order amount to NGN if Paystack merchant only settles NGN
+        payload.currency = "NGN";
+        payload.amount = Math.max(10000, Math.round(numericAmount * USD_TO_NGN_RATE * 100));
         const retryRes = await fetch("https://api.paystack.co/transaction/initialize", {
           method: "POST",
           headers: {
@@ -452,6 +484,9 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
  */
 paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => {
   try {
+    if (!PAYSTACK_SECRET) {
+      return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
+    }
     const { reference } = req.params;
     if (!reference) {
       return res.status(400).json({ status: false, error: "Reference is required" });
@@ -523,6 +558,9 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
  */
 paymentsRouter.post("/webhook", async (req: Request, res: Response) => {
   try {
+    if (!PAYSTACK_SECRET) {
+      return res.sendStatus(503);
+    }
     const hash = crypto
       .createHmac("sha512", PAYSTACK_SECRET)
       .update(JSON.stringify(req.body))
