@@ -305,6 +305,60 @@ export async function runMigrations() {
     )
   `);
 
+  // Self-serve ad campaign billing, rate, and placement columns
+  await query(`
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS owner_id TEXT;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS billing_model TEXT DEFAULT 'click';
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT 'NGN';
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS country_code TEXT DEFAULT 'NG';
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS unit_rate DOUBLE PRECISION DEFAULT 50;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS budget_cap DOUBLE PRECISION DEFAULT 5000;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS spent_amount DOUBLE PRECISION DEFAULT 0;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS pending_charge DOUBLE PRECISION DEFAULT 0;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS total_billed DOUBLE PRECISION DEFAULT 0;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS charge_threshold DOUBLE PRECISION DEFAULT 2500;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS views INTEGER DEFAULT 0;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS placements TEXT[] DEFAULT ARRAY['feed','explore'];
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS billing_status TEXT DEFAULT 'ok';
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS payment_method_id TEXT;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS cta_price TEXT;
+  `);
+
+  // Saved Paystack card authorizations for auto-charge ad billing
+  await query(`
+    CREATE TABLE IF NOT EXISTS payment_cards (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      email TEXT NOT NULL,
+      country_code TEXT NOT NULL DEFAULT 'NG',
+      currency TEXT NOT NULL DEFAULT 'NGN',
+      authorization_code TEXT NOT NULL,
+      card_type TEXT,
+      last4 TEXT,
+      exp_month TEXT,
+      exp_year TEXT,
+      bank TEXT,
+      reference TEXT,
+      is_default BOOLEAN DEFAULT true,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  // Ad auto-charge billing ledger
+  await query(`
+    CREATE TABLE IF NOT EXISTS ad_charges (
+      id TEXT PRIMARY KEY,
+      ad_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      amount DOUBLE PRECISION NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'NGN',
+      reference TEXT,
+      status TEXT NOT NULL DEFAULT 'success',
+      reason TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   // Media filter columns on posts table
   await query(`
     ALTER TABLE posts ADD COLUMN IF NOT EXISTS filter_id TEXT;

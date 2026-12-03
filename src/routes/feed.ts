@@ -50,8 +50,15 @@ export function createFeedRouter(io: Server) {
       const paginatedPosts = allPosts.slice(startIndex, startIndex + limit);
       const hasMore = startIndex + limit < allPosts.length;
 
-      // Interleave active ads every 4 posts
-      const activeAds = Object.values(db.ads || {}).filter(a => a.status === 'active');
+      // Interleave active feed-placement ads every 4 posts (prioritized by selected rate)
+      const activeAds = Object.values(db.ads || {})
+        .filter((a) => {
+          if (a.status !== "active") return false;
+          if (a.budgetCap && (a.spentAmount || 0) >= a.budgetCap) return false;
+          if (Array.isArray(a.placements) && !a.placements.includes("feed")) return false;
+          return true;
+        })
+        .sort((a, b) => Number(b.unitRate || 0) - Number(a.unitRate || 0));
       const feedWithAds: any[] = [];
       let adIndex = (page - 1) * 2;
 
@@ -64,6 +71,11 @@ export function createFeedRouter(io: Server) {
             id: ad.id,
             isAd: true,
             adType: ad.adType,
+            targetType: ad.targetType,
+            targetId: ad.targetId,
+            ownerId: ad.ownerId,
+            billingModel: ad.billingModel,
+            ctaPrice: ad.ctaPrice,
             mediaUrl: ad.mediaUrl,
             videoUrl: ad.adType === 'video' ? ad.mediaUrl : undefined,
             imageUrl: ad.adType === 'image' ? ad.mediaUrl : (ad.adType === 'video' ? undefined : ad.advertiserAvatar),
@@ -72,13 +84,13 @@ export function createFeedRouter(io: Server) {
             caption: ad.caption,
             advertiserName: ad.advertiserName,
             advertiserAvatar: ad.advertiserAvatar,
-            sponsorBadge: ad.sponsorBadge || "Sponsored",
+            sponsorBadge: ad.sponsorBadge || "Promoted",
             ctaText: ad.ctaText || "Learn More",
             ctaUrl: ad.ctaUrl,
             category: ad.category,
-            likesCount: ad.impressions || 1420,
-            commentsCount: ad.clicks || 184,
-            sharesCount: 52,
+            likesCount: ad.impressions || 0,
+            commentsCount: ad.clicks || 0,
+            sharesCount: ad.views || 0,
             animalName: ad.advertiserName,
             animalUsername: `@${ad.advertiserName.toLowerCase().replace(/[^a-z0-9]/g, '')}`,
             animalAvatar: ad.advertiserAvatar,

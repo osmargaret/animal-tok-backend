@@ -173,8 +173,38 @@ export interface AuditLog {
   timestamp: string;
 }
 
+export interface SavedPaymentCard {
+  id: string;
+  userId: string;
+  email: string;
+  countryCode: string;
+  currency: 'NGN' | 'USD';
+  authorizationCode: string;
+  cardType: string;
+  last4: string;
+  expMonth: string;
+  expYear: string;
+  bank?: string;
+  reference: string;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface AdChargeRecord {
+  id: string;
+  adId: string;
+  userId: string;
+  amount: number;
+  currency: 'NGN' | 'USD';
+  reference?: string;
+  status: 'success' | 'failed';
+  reason: string;
+  createdAt: string;
+}
+
 export interface AdCampaign {
   id: string;
+  ownerId?: string;
   title: string;
   advertiserName: string;
   advertiserAvatar: string;
@@ -185,10 +215,24 @@ export interface AdCampaign {
   sponsorBadge: string;
   ctaText: string;
   ctaUrl: string;
+  ctaPrice?: string;
   status: 'active' | 'paused' | 'completed';
-  targetType: 'external' | 'post' | 'event' | 'service' | 'sound';
+  targetType: 'external' | 'post' | 'product' | 'event' | 'service' | 'sound';
   targetId?: string;
+  billingModel?: 'click' | 'view' | 'impression';
+  currency?: 'NGN' | 'USD';
+  countryCode?: string;
+  unitRate?: number;
+  budgetCap?: number;
+  spentAmount?: number;
+  pendingCharge?: number;
+  totalBilled?: number;
+  chargeThreshold?: number;
+  placements?: ('feed' | 'explore')[];
+  billingStatus?: 'ok' | 'payment_failed' | 'completed';
+  paymentMethodId?: string;
   impressions: number;
+  views?: number;
   clicks: number;
   createdAt: string;
 }

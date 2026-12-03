@@ -1,6 +1,8 @@
 import { Router, Request, Response } from "express";
 import crypto from "crypto";
+import { query } from "../db/postgres";
 import { getDb, saveDb } from "../db";
+import { SavedPaymentCard } from "../types";
 
 export const paymentsRouter = Router();
 
@@ -8,6 +10,380 @@ const PAYSTACK_SECRET =
   process.env.PAYSTACK_SECRET ||
   process.env.PAYSTACK_SECRET_KEY ||
   "sk_test_30c5651e1fa89e38d79ab5768016cda82caecdea";
+
+const USD_TO_NGN_RATE = Number(process.env.USD_TO_NGN_RATE || 1600);
+
+export function resolveCountryBilling(countryCode?: string): {
+  countryCode: string;
+  currency: "NGN" | "USD";
+  verifyAmount: number;
+  thresholdAmount: number;
+} {
+  const clean = String(countryCode || "NG").trim().toUpperCase() || "NG";
+  if (clean === "NG" || clean === "NIGERIA") {
+    return {
+      countryCode: "NG",
+      currency: "NGN",
+      verifyAmount: 100, // ₦100 Paystack card verification charge
+      thresholdAmount: 2500, // ₦2,500 auto-charge threshold
+    };
+  }
+  return {
+    countryCode: clean.slice(0, 8),
+    currency: "USD",
+    verifyAmount: 1, // $1.00 international Paystack card verification charge
+    thresholdAmount: 10, // $10.00 auto-charge threshold
+  };
+}
+
+export function sanitizeCard(c: SavedPaymentCard) {
+  return {
+    id: c.id,
+    userId: c.userId,
+    email: c.email,
+    countryCode: c.countryCode,
+    currency: c.currency,
+    cardType: c.cardType,
+    last4: c.last4,
+    expMonth: c.expMonth,
+    expYear: c.expYear,
+    bank: c.bank,
+    isDefault: c.isDefault,
+    createdAt: c.createdAt,
+  };
+}
+
+function mapCardRow(r: any): SavedPaymentCard {
+  return {
+    id: r.id,
+    userId: r.user_id,
+    email: r.email,
+    countryCode: r.country_code || "NG",
+    currency: (r.currency === "USD" ? "USD" : "NGN") as "NGN" | "USD",
+    authorizationCode: r.authorization_code,
+    cardType: r.card_type || "Card",
+    last4: r.last4 || "0000",
+    expMonth: r.exp_month || "12",
+    expYear: r.exp_year || "2028",
+    bank: r.bank || "",
+    reference: r.reference || "",
+    isDefault: Boolean(r.is_default),
+    createdAt: r.created_at,
+  };
+}
+
+export async function getUserCards(userId: string): Promise<SavedPaymentCard[]> {
+  if (!userId) return [];
+  const { rows } = await query(
+    "SELECT * FROM payment_cards WHERE user_id = $1 ORDER BY is_default DESC, created_at DESC",
+    [userId]
+  );
+  return rows.map(mapCardRow);
+}
+
+export async function getCardForBilling(userId: string, cardId?: string): Promise<SavedPaymentCard | null> {
+  const cards = await getUserCards(userId);
+  if (cards.length === 0) return null;
+  if (cardId) {
+    const matched = cards.find((c) => c.id === cardId);
+    if (matched) return matched;
+  }
+  return cards.find((c) => c.isDefault) || cards[0];
+}
+
+async function saveVerifiedPaystackCard(txData: any, overrideUserId?: string, overrideCountryCode?: string): Promise<SavedPaymentCard | null> {
+  const auth = txData?.authorization;
+  if (!auth?.authorization_code) return null;
+
+  const metadata = txData.metadata || {};
+  const userId = String(overrideUserId || metadata.userId || "").trim();
+  if (!userId) return null;
+
+  const email = String(txData.customer?.email || metadata.email || "").trim() || "user@animandler.com";
+  const billing = resolveCountryBilling(overrideCountryCode || metadata.countryCode || auth.country_code || "NG");
+  const cardId = `card_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  // Avoid saving duplicate exact reference
+  const ref = String(txData.reference || "");
+  if (ref) {
+    const existing = await query("SELECT * FROM payment_cards WHERE reference = $1", [ref]);
+    if (existing.rows.length > 0) {
+      return mapCardRow(existing.rows[0]);
+    }
+  }
+
+  // Mark previous cards as non-default so newly verified card becomes default
+  await query("UPDATE payment_cards SET is_default = false WHERE user_id = $1", [userId]);
+
+  await query(
+    `INSERT INTO payment_cards (
+      id, user_id, email, country_code, currency, authorization_code,
+      card_type, last4, exp_month, exp_year, bank, reference, is_default
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true)`,
+    [
+      cardId,
+      userId,
+      email,
+      billing.countryCode,
+      billing.currency,
+      auth.authorization_code,
+      String(auth.card_type || auth.brand || "Card").trim(),
+      String(auth.last4 || "0000"),
+      String(auth.exp_month || "12"),
+      String(auth.exp_year || "2028"),
+      String(auth.bank || ""),
+      ref,
+    ]
+  );
+
+  const cards = await getUserCards(userId);
+  return cards.find((c) => c.id === cardId) || cards[0] || null;
+}
+
+/**
+ * Charge a saved Paystack card authorization for accrued ad spend.
+ * Supports NGN natively and falls back cleanly to NGN conversion if USD isn't enabled on merchant Paystack.
+ */
+export async function chargeSavedCardForAd(params: {
+  userId: string;
+  adId: string;
+  adTitle?: string;
+  amount: number;
+  currency: "NGN" | "USD";
+  paymentMethodId?: string;
+  reason: string;
+}): Promise<{ ok: boolean; reference?: string; chargedAmount?: number; chargedCurrency?: string; error?: string }> {
+  const { userId, adId, adTitle, amount, currency, paymentMethodId, reason } = params;
+  const card = await getCardForBilling(userId, paymentMethodId);
+  if (!card) {
+    return { ok: false, error: "No saved payment card found." };
+  }
+
+  const roundedAmount = Math.max(0.5, Number(amount.toFixed(2)));
+  let chargeCurrency: "NGN" | "USD" = currency === "USD" ? "USD" : "NGN";
+  let subunitAmount = Math.round(roundedAmount * 100);
+
+  const attemptCharge = async (curr: "NGN" | "USD", minorAmount: number) => {
+    const res = await fetch("https://api.paystack.co/transaction/charge_authorization", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${PAYSTACK_SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        authorization_code: card.authorizationCode,
+        email: card.email,
+        amount: minorAmount,
+        currency: curr,
+        metadata: {
+          type: "ad_auto_charge",
+          adId,
+          userId,
+          reason,
+          displayAmount: roundedAmount,
+          displayCurrency: currency,
+        },
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && data?.status && data?.data?.status === "success", data };
+  };
+
+  try {
+    let result = await attemptCharge(chargeCurrency, subunitAmount);
+
+    // If Paystack merchant only supports NGN settlement, convert USD -> NGN and retry cleanly
+    if (!result.ok && chargeCurrency === "USD") {
+      const ngnEquivalent = Math.max(100, Math.round(roundedAmount * USD_TO_NGN_RATE));
+      result = await attemptCharge("NGN", ngnEquivalent * 100);
+      if (result.ok) {
+        chargeCurrency = "NGN";
+        subunitAmount = ngnEquivalent * 100;
+      }
+    }
+
+    const chargeId = `chg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const reference = result.data?.data?.reference || "";
+    const status = result.ok ? "success" : "failed";
+
+    await query(
+      `INSERT INTO ad_charges (id, ad_id, user_id, amount, currency, reference, status, reason)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [chargeId, adId, userId, roundedAmount, currency, reference, status, reason]
+    );
+
+    try {
+      const db = await getDb();
+      if (!db.notifications[userId]) db.notifications[userId] = [];
+      db.notifications[userId].unshift({
+        id: `n_ad_${Date.now()}`,
+        userId,
+        type: "system",
+        title: result.ok ? "Ad Auto-Charge Receipt 💳" : "Ad Billing Attention Needed ⚠️",
+        message: result.ok
+          ? `Charged ${currency === "NGN" ? "₦" : "$"}${roundedAmount.toFixed(currency === "NGN" ? 0 : 2)} to card •••• ${card.last4} for "${adTitle || "Promoted Campaign"}".`
+          : `Auto-charge failed on card •••• ${card.last4} for "${adTitle || "Promoted Campaign"}". Campaign paused until card is updated.`,
+        timestamp: "Just now",
+        read: false,
+      });
+      await saveDb(db);
+    } catch {}
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: result.data?.message || result.data?.data?.gateway_response || "Card charge declined",
+      };
+    }
+
+    return {
+      ok: true,
+      reference,
+      chargedAmount: roundedAmount,
+      chargedCurrency: currency,
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || "Paystack authorization charge failed" };
+  }
+}
+
+/**
+ * List saved Paystack payment cards for a user
+ * GET /api/payments/cards?userId=...
+ */
+paymentsRouter.get("/cards", async (req: Request, res: Response) => {
+  try {
+    const userId = String(req.query.userId || "").trim();
+    if (!userId) return res.json([]);
+    const cards = await getUserCards(userId);
+    res.json(cards.map(sanitizeCard));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to fetch saved cards" });
+  }
+});
+
+/**
+ * Initialize a Paystack Card-Only Checkout to tokenize & save the user's card
+ * POST /api/payments/cards/initialize
+ */
+paymentsRouter.post("/cards/initialize", async (req: Request, res: Response) => {
+  try {
+    const { userId, email, countryCode, callback_url } = req.body;
+    if (!userId || !email) {
+      return res.status(400).json({ status: false, error: "userId and email are required to add a card." });
+    }
+
+    const billing = resolveCountryBilling(countryCode);
+    const reference = `CARD_${Date.now()}_${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    const attemptInit = async (currency: "NGN" | "USD", amountUnits: number) => {
+      const payload: Record<string, any> = {
+        email: String(email).trim(),
+        amount: Math.round(amountUnits * 100),
+        currency,
+        reference,
+        channels: ["card"],
+        metadata: {
+          type: "card_link",
+          userId: String(userId),
+          email: String(email).trim(),
+          countryCode: billing.countryCode,
+          preferredCurrency: billing.currency,
+        },
+      };
+      if (callback_url) payload.callback_url = callback_url;
+
+      const psRes = await fetch("https://api.paystack.co/transaction/initialize", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PAYSTACK_SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      const psData = await psRes.json();
+      return { ok: psRes.ok && Boolean(psData?.status), data: psData };
+    };
+
+    let initRes = await attemptInit(billing.currency, billing.verifyAmount);
+    if (!initRes.ok && billing.currency === "USD") {
+      initRes = await attemptInit("NGN", Math.max(100, Math.round(billing.verifyAmount * USD_TO_NGN_RATE)));
+    }
+
+    if (!initRes.ok) {
+      return res.status(400).json(initRes.data || { status: false, error: "Unable to initialize Paystack card checkout" });
+    }
+
+    res.json({
+      status: true,
+      authorizationUrl: initRes.data.data?.authorization_url,
+      reference: initRes.data.data?.reference || reference,
+      currency: billing.currency,
+      countryCode: billing.countryCode,
+      verifyAmount: billing.verifyAmount,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: false, error: err.message || "Card initialization failed" });
+  }
+});
+
+/**
+ * Verify a completed Paystack card-link transaction and persist reusable card authorization
+ * GET /api/payments/cards/verify/:reference?userId=...&countryCode=...
+ */
+paymentsRouter.get("/cards/verify/:reference", async (req: Request, res: Response) => {
+  try {
+    const reference = String(req.params.reference || "").trim();
+    const userId = String(req.query.userId || "").trim();
+    const countryCode = String(req.query.countryCode || "").trim();
+
+    if (!reference) {
+      return res.status(400).json({ status: false, error: "Reference is required." });
+    }
+
+    const psRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+      headers: { Authorization: `Bearer ${PAYSTACK_SECRET}` },
+    });
+    const psData = await psRes.json();
+
+    if (!psRes.ok || !psData?.status || psData?.data?.status !== "success") {
+      return res.status(400).json({
+        status: false,
+        error: psData?.data?.gateway_response || psData?.message || "Card verification has not completed yet on Paystack.",
+      });
+    }
+
+    const saved = await saveVerifiedPaystackCard(psData.data, userId || undefined, countryCode || undefined);
+    if (!saved) {
+      return res.status(400).json({
+        status: false,
+        error: "Paystack did not return a reusable card authorization for this transaction.",
+      });
+    }
+
+    res.json({ status: true, card: sanitizeCard(saved) });
+  } catch (err: any) {
+    res.status(500).json({ status: false, error: err.message || "Failed to verify saved card" });
+  }
+});
+
+/**
+ * Delete a saved card
+ * DELETE /api/payments/cards/:id?userId=...
+ */
+paymentsRouter.delete("/cards/:id", async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || "");
+    const userId = String(req.query.userId || "").trim();
+    if (!id || !userId) {
+      return res.status(400).json({ error: "Card id and userId are required" });
+    }
+    await query("DELETE FROM payment_cards WHERE id = $1 AND user_id = $2", [id, userId]);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to remove card" });
+  }
+});
 
 /**
  * Initialize a Paystack payment session
@@ -24,7 +400,6 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
       });
     }
 
-    // Paystack takes amount in lowest currency subunit (kobo for NGN, cents for USD)
     const subunitAmount = Math.round(Number(amount) * 100);
 
     const payload: Record<string, any> = {
@@ -33,13 +408,8 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
       metadata: metadata || {},
     };
 
-    if (currency) {
-      payload.currency = currency;
-    }
-
-    if (callback_url) {
-      payload.callback_url = callback_url;
-    }
+    if (currency) payload.currency = currency;
+    if (callback_url) payload.callback_url = callback_url;
 
     const paystackRes = await fetch("https://api.paystack.co/transaction/initialize", {
       method: "POST",
@@ -53,8 +423,6 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
     const data = await paystackRes.json();
 
     if (!paystackRes.ok || !data.status) {
-      console.warn("Paystack initialize error, trying fallback:", data);
-      // If error was currency related (e.g. USD on standard NGN account), try without explicit currency
       if (payload.currency) {
         delete payload.currency;
         const retryRes = await fetch("https://api.paystack.co/transaction/initialize", {
@@ -66,9 +434,7 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
           body: JSON.stringify(payload),
         });
         const retryData = await retryRes.json();
-        if (retryData.status) {
-          return res.json(retryData);
-        }
+        if (retryData.status) return res.json(retryData);
       }
       return res.status(400).json(data);
     }
@@ -87,7 +453,6 @@ paymentsRouter.post("/initialize", async (req: Request, res: Response) => {
 paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => {
   try {
     const { reference } = req.params;
-
     if (!reference) {
       return res.status(400).json({ status: false, error: "Reference is required" });
     }
@@ -105,18 +470,20 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
       return res.status(400).json(data);
     }
 
-    // If payment was successful, persist notification and audit
     if (data.data?.status === "success") {
+      if (data.data?.metadata?.type === "card_link") {
+        await saveVerifiedPaystackCard(data.data).catch((e) => console.warn("Card link verify warn:", e));
+      }
+
       try {
         const db = await getDb();
         const customerEmail = data.data.customer?.email;
         const metadata = data.data.metadata || {};
 
-        // Find or create notification
         const notifId = `notif_${Date.now()}`;
         const newNotif = {
           id: notifId,
-          userId: metadata.customerId || "u_1",
+          userId: metadata.customerId || metadata.userId || "u_1",
           type: "system" as const,
           title: "Payment Confirmed 🎉",
           message: `Your payment of ${data.data.currency} ${(data.data.amount / 100).toFixed(2)} for "${metadata.itemName || "Marketplace Item"}" was successful! Ref: ${reference}`,
@@ -129,7 +496,6 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
         }
         db.notifications[newNotif.userId].unshift(newNotif);
 
-        // Record audit log
         db.auditLogs.unshift({
           id: `audit_${Date.now()}`,
           adminName: "Paystack Gateway",
@@ -165,7 +531,10 @@ paymentsRouter.post("/webhook", async (req: Request, res: Response) => {
     if (hash === req.headers["x-paystack-signature"]) {
       const event = req.body;
       if (event.event === "charge.success") {
-        console.log(`💰 Paystack Webhook: Payment success for ref ${event.data.reference}`);
+        console.log(`💰 Paystack Webhook: Payment success for ref ${event.data?.reference}`);
+        if (event.data?.metadata?.type === "card_link") {
+          await saveVerifiedPaystackCard(event.data).catch(() => {});
+        }
       }
       res.sendStatus(200);
     } else {

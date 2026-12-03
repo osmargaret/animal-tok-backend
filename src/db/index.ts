@@ -252,12 +252,37 @@ export async function getDb(): Promise<DatabaseSchema> {
   const ads: DatabaseSchema["ads"] = {};
   for (const a of adsRes.rows) {
     ads[a.id] = {
-      id: a.id, title: a.title, advertiserName: a.advertiser_name,
-      advertiserAvatar: a.advertiser_avatar, adType: a.ad_type,
-      mediaUrl: a.media_url, caption: a.caption, category: a.category,
-      sponsorBadge: a.sponsor_badge, ctaText: a.cta_text, ctaUrl: a.cta_url,
-      status: a.status, targetType: a.target_type, targetId: a.target_id,
-      impressions: Number(a.impressions || 0), clicks: Number(a.clicks || 0),
+      id: a.id,
+      ownerId: a.owner_id || undefined,
+      title: a.title,
+      advertiserName: a.advertiser_name,
+      advertiserAvatar: a.advertiser_avatar,
+      adType: a.ad_type,
+      mediaUrl: a.media_url,
+      caption: a.caption,
+      category: a.category,
+      sponsorBadge: a.sponsor_badge,
+      ctaText: a.cta_text,
+      ctaUrl: a.cta_url,
+      ctaPrice: a.cta_price || undefined,
+      status: a.status,
+      targetType: a.target_type,
+      targetId: a.target_id,
+      billingModel: a.billing_model || "click",
+      currency: a.currency || "NGN",
+      countryCode: a.country_code || "NG",
+      unitRate: a.unit_rate !== null && a.unit_rate !== undefined ? Number(a.unit_rate) : 50,
+      budgetCap: a.budget_cap !== null && a.budget_cap !== undefined ? Number(a.budget_cap) : 5000,
+      spentAmount: Number(a.spent_amount || 0),
+      pendingCharge: Number(a.pending_charge || 0),
+      totalBilled: Number(a.total_billed || 0),
+      chargeThreshold: a.charge_threshold !== null && a.charge_threshold !== undefined ? Number(a.charge_threshold) : 2500,
+      placements: Array.isArray(a.placements) && a.placements.length > 0 ? a.placements : ["feed", "explore"],
+      billingStatus: a.billing_status || "ok",
+      paymentMethodId: a.payment_method_id || undefined,
+      impressions: Number(a.impressions || 0),
+      views: Number(a.views || 0),
+      clicks: Number(a.clicks || 0),
       createdAt: a.created_at,
     };
   }
@@ -462,19 +487,38 @@ export async function saveDb(data: DatabaseSchema): Promise<void> {
   // Upsert ads
   for (const a of Object.values(data.ads || {})) {
     await query(`
-      INSERT INTO ads (id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
-        caption, category, sponsor_badge, cta_text, cta_url, status, target_type, target_id,
-        impressions, clicks, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+      INSERT INTO ads (
+        id, owner_id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
+        caption, category, sponsor_badge, cta_text, cta_url, cta_price, status, target_type, target_id,
+        billing_model, currency, country_code, unit_rate, budget_cap, spent_amount, pending_charge,
+        total_billed, charge_threshold, placements, billing_status, payment_method_id,
+        impressions, views, clicks, created_at
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
       ON CONFLICT (id) DO UPDATE SET
+        owner_id=EXCLUDED.owner_id,
         title=EXCLUDED.title, advertiser_name=EXCLUDED.advertiser_name,
         advertiser_avatar=EXCLUDED.advertiser_avatar, ad_type=EXCLUDED.ad_type,
         media_url=EXCLUDED.media_url, caption=EXCLUDED.caption, category=EXCLUDED.category,
         sponsor_badge=EXCLUDED.sponsor_badge, cta_text=EXCLUDED.cta_text, cta_url=EXCLUDED.cta_url,
-        status=EXCLUDED.status, impressions=EXCLUDED.impressions, clicks=EXCLUDED.clicks
-    `, [a.id, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
-        a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.status,
-        a.targetType, a.targetId || null, a.impressions || 0, a.clicks || 0, a.createdAt]);
+        cta_price=EXCLUDED.cta_price, status=EXCLUDED.status, target_type=EXCLUDED.target_type, target_id=EXCLUDED.target_id,
+        billing_model=EXCLUDED.billing_model, currency=EXCLUDED.currency, country_code=EXCLUDED.country_code,
+        unit_rate=EXCLUDED.unit_rate, budget_cap=EXCLUDED.budget_cap, spent_amount=EXCLUDED.spent_amount,
+        pending_charge=EXCLUDED.pending_charge, total_billed=EXCLUDED.total_billed,
+        charge_threshold=EXCLUDED.charge_threshold, placements=EXCLUDED.placements,
+        billing_status=EXCLUDED.billing_status, payment_method_id=EXCLUDED.payment_method_id,
+        impressions=EXCLUDED.impressions, views=EXCLUDED.views, clicks=EXCLUDED.clicks
+    `, [
+      a.id, a.ownerId || null, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
+      a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.ctaPrice || null, a.status,
+      a.targetType, a.targetId || null,
+      a.billingModel || "click", a.currency || "NGN", a.countryCode || "NG",
+      a.unitRate ?? 50, a.budgetCap ?? 5000, a.spentAmount ?? 0, a.pendingCharge ?? 0,
+      a.totalBilled ?? 0, a.chargeThreshold ?? 2500,
+      a.placements && a.placements.length > 0 ? a.placements : ["feed", "explore"],
+      a.billingStatus || "ok", a.paymentMethodId || null,
+      a.impressions || 0, a.views || 0, a.clicks || 0, a.createdAt
+    ]);
   }
 
   // Upsert sounds
