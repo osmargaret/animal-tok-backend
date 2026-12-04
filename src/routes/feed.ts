@@ -6,8 +6,10 @@ import {
   getDb,
   incrementPostShareInDb,
   setPostLikeInDb,
+  upsertAnimalInDb,
   upsertCommentInDb,
   upsertPostInDb,
+  upsertUserInDb,
 } from "../db";
 import { Server } from "socket.io";
 import { Post, PostComment } from "../types";
@@ -173,13 +175,16 @@ export function createFeedRouter(io: Server) {
       }
       
       let animal = db.animals[animalId || ""];
+      let animalCreatedOrModified = false;
+      let userAnimalsModified = false;
+      const authUser = db.users?.[authUserId];
+
       if (!animal && animalName) {
         animal = Object.values(db.animals).find(
           (a) => a.handlerId === authUserId && a.name.toLowerCase() === animalName.toLowerCase()
         );
       }
       if (!animal) {
-        const authUser = db.users?.[authUserId];
         const newAnimalId = animalId || `a_${Date.now()}`;
         animal = {
           id: newAnimalId,
@@ -200,14 +205,31 @@ export function createFeedRouter(io: Server) {
           createdAt: new Date().toISOString(),
         };
         db.animals[newAnimalId] = animal;
+        animalCreatedOrModified = true;
+        if (authUser) {
+          if (!Array.isArray(authUser.animals)) authUser.animals = [];
+          if (!authUser.animals.includes(newAnimalId)) {
+            authUser.animals.push(newAnimalId);
+            userAnimalsModified = true;
+          }
+        }
       } else if (animalName && (animal.handlerId === authUserId || req.auth!.isAdmin)) {
         animal.name = animalName;
         if (animalUsername) animal.username = animalUsername;
         if (animalAvatar) animal.avatar = animalAvatar;
+        animalCreatedOrModified = true;
       }
 
       if (imageUrl && Array.isArray(animal.photos) && !animal.photos.includes(imageUrl)) {
         animal.photos.unshift(imageUrl);
+        animalCreatedOrModified = true;
+      }
+
+      if (animalCreatedOrModified) {
+        await upsertAnimalInDb(animal);
+      }
+      if (authUser && userAnimalsModified) {
+        await upsertUserInDb(authUser);
       }
 
       const postId = `post_${Date.now()}`;

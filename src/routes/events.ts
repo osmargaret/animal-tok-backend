@@ -38,6 +38,7 @@ eventsRouter.post("/", requireAuth, async (req: Request, res: Response): Promise
       organizerName,
       isPaid,
       ticketPrice,
+      currency,
       capacity,
     } = req.body;
 
@@ -64,6 +65,11 @@ eventsRouter.post("/", requireAuth, async (req: Request, res: Response): Promise
     const user = db.users[authUserId];
     const eventId = `evt_${Date.now()}`;
 
+    const isNaira =
+      currency === "₦" ||
+      String(currency || "").toUpperCase() === "NGN" ||
+      String(ticketPrice || "").includes("₦");
+    const currencySymbol = isNaira ? "₦" : "$";
     const numericPrice = typeof ticketPrice === "number"
       ? ticketPrice
       : parseFloat(String(ticketPrice || "0").replace(/[^0-9.]/g, "")) || 0;
@@ -83,8 +89,11 @@ eventsRouter.post("/", requireAuth, async (req: Request, res: Response): Promise
       organizerName: organizerName || (user ? user.name : "Animandler Host"),
       isAttending: true,
       isPaid: Boolean(isPaid && numericPrice > 0),
-      ticketPrice: numericPrice > 0 ? `$${numericPrice.toFixed(2)}` : "Free",
-      currency: "$",
+      ticketPrice:
+        numericPrice > 0
+          ? `${currencySymbol}${isNaira ? Math.round(numericPrice).toLocaleString() : numericPrice.toFixed(2)}`
+          : "Free",
+      currency: currencySymbol,
       capacity: capacity ? Number(capacity) : 50,
       ticketsSold: isPaid ? 1 : 0,
       status: "upcoming",
