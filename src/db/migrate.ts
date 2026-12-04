@@ -32,6 +32,7 @@ export async function runMigrations() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_type TEXT DEFAULT 'handler';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_name TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS specialization TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS token_balance DOUBLE PRECISION NOT NULL DEFAULT 0;
   `);
 
   // Animal profiles table
@@ -319,6 +320,27 @@ export async function runMigrations() {
     ALTER TABLE ads ADD COLUMN IF NOT EXISTS billing_status TEXT DEFAULT 'ok';
     ALTER TABLE ads ADD COLUMN IF NOT EXISTS payment_method_id TEXT;
     ALTER TABLE ads ADD COLUMN IF NOT EXISTS cta_price TEXT;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS cta_action TEXT;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS target_reach INTEGER DEFAULT 0;
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS location_preference TEXT DEFAULT 'country';
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS pet_handler_preference TEXT[] DEFAULT ARRAY['all'];
+    ALTER TABLE ads ADD COLUMN IF NOT EXISTS tokens_spent INTEGER DEFAULT 0;
+  `);
+
+  // Boost Token wallet transaction ledger (idempotent Paystack credits + campaign debits)
+  await query(`
+    CREATE TABLE IF NOT EXISTS token_transactions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      tokens DOUBLE PRECISION NOT NULL,
+      amount DOUBLE PRECISION DEFAULT 0,
+      currency TEXT DEFAULT 'NGN',
+      reference TEXT UNIQUE,
+      ad_id TEXT,
+      description TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
   `);
 
   // Saved Paystack card authorizations for auto-charge ad billing

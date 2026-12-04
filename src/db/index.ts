@@ -123,6 +123,7 @@ export async function getDb(): Promise<DatabaseSchema> {
       specialization: u.specialization || undefined,
       animals: u.animals || [],
       pushToken: u.push_token,
+      tokenBalance: Number(u.token_balance || 0),
       createdAt: u.created_at,
     };
   }
@@ -285,9 +286,14 @@ export async function getDb(): Promise<DatabaseSchema> {
       ctaText: a.cta_text,
       ctaUrl: a.cta_url,
       ctaPrice: a.cta_price || undefined,
+      ctaAction: a.cta_action || undefined,
       status: a.status,
       targetType: a.target_type,
       targetId: a.target_id,
+      targetReach: a.target_reach !== null && a.target_reach !== undefined ? Number(a.target_reach) : undefined,
+      locationPreference: a.location_preference || undefined,
+      petHandlerPreference: Array.isArray(a.pet_handler_preference) ? a.pet_handler_preference : undefined,
+      tokensSpent: a.tokens_spent !== null && a.tokens_spent !== undefined ? Number(a.tokens_spent) : undefined,
       billingModel: a.billing_model || "click",
       currency: a.currency || "NGN",
       countryCode: a.country_code || "NG",
@@ -657,24 +663,115 @@ export async function upsertAuditLogInDb(l: DatabaseSchema["auditLogs"][number])
   `, [l.id, l.adminName, l.action, l.details, l.timestamp]);
 }
 
+export async function creditUserTokensIdempotent(input: {
+  userId: string;
+  tokens: number;
+  amount: number;
+  currency: string;
+  reference: string;
+  description?: string;
+}): Promise<{ credited: boolean; tokenBalance: number }> {
+  await ensureReady();
+  const txId = `tok_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const ins = await query(
+    `INSERT INTO token_transactions (id, user_id, type, tokens, amount, currency, reference, description)
+     VALUES ($1, $2, 'purchase', $3, $4, $5, $6, $7)
+     ON CONFLICT (reference) DO NOTHING
+     RETURNING id`,
+    [
+      txId,
+      input.userId,
+      input.tokens,
+      input.amount,
+      input.currency,
+      input.reference,
+      input.description || `Purchased ${input.tokens} Boost Tokens`,
+    ]
+  );
+
+  if (ins.rows.length > 0) {
+    const upd = await query(
+      `UPDATE users SET token_balance = COALESCE(token_balance, 0) + $2 WHERE id = $1 RETURNING token_balance`,
+      [input.userId, input.tokens]
+    );
+    const nextBalance = Number(
+      upd.rows?.[0]?.token_balance ?? ((inMemoryDb?.users?.[input.userId]?.tokenBalance || 0) + input.tokens)
+    );
+    if (inMemoryDb?.users?.[input.userId]) {
+      inMemoryDb.users[input.userId].tokenBalance = nextBalance;
+    }
+    return { credited: true, tokenBalance: nextBalance };
+  }
+
+  const curRes = await query(`SELECT token_balance FROM users WHERE id = $1 LIMIT 1`, [input.userId]);
+  const existingBalance = Number(
+    curRes.rows?.[0]?.token_balance ?? inMemoryDb?.users?.[input.userId]?.tokenBalance ?? 0
+  );
+  if (inMemoryDb?.users?.[input.userId]) {
+    inMemoryDb.users[input.userId].tokenBalance = existingBalance;
+  }
+  return { credited: false, tokenBalance: existingBalance };
+}
+
+export async function debitUserTokensAtomic(input: {
+  userId: string;
+  tokens: number;
+  adId: string;
+  description?: string;
+}): Promise<{ ok: boolean; tokenBalance: number }> {
+  await ensureReady();
+  const upd = await query(
+    `UPDATE users SET token_balance = COALESCE(token_balance, 0) - $2
+     WHERE id = $1 AND COALESCE(token_balance, 0) >= $2
+     RETURNING token_balance`,
+    [input.userId, input.tokens]
+  );
+
+  if (upd.rows.length === 0) {
+    const curRes = await query(`SELECT token_balance FROM users WHERE id = $1 LIMIT 1`, [input.userId]);
+    const bal = Number(
+      curRes.rows?.[0]?.token_balance ?? inMemoryDb?.users?.[input.userId]?.tokenBalance ?? 0
+    );
+    if (inMemoryDb?.users?.[input.userId]) {
+      inMemoryDb.users[input.userId].tokenBalance = bal;
+    }
+    return { ok: false, tokenBalance: bal };
+  }
+
+  const nextBalance = Number(upd.rows[0].token_balance ?? 0);
+  if (inMemoryDb?.users?.[input.userId]) {
+    inMemoryDb.users[input.userId].tokenBalance = nextBalance;
+  }
+  const txId = `tok_spend_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  await query(
+    `INSERT INTO token_transactions (id, user_id, type, tokens, amount, currency, ad_id, description)
+     VALUES ($1, $2, 'boost_spend', $3, 0, 'TOK', $4, $5)`,
+    [txId, input.userId, -Math.abs(input.tokens), input.adId, input.description || "Launched boost campaign"]
+  );
+  return { ok: true, tokenBalance: nextBalance };
+}
+
 export async function upsertAdInDb(a: NonNullable<DatabaseSchema["ads"]>[string]) {
   await ensureReady();
   await query(`
     INSERT INTO ads (
       id, owner_id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
-      caption, category, sponsor_badge, cta_text, cta_url, cta_price, status, target_type, target_id,
+      caption, category, sponsor_badge, cta_text, cta_url, cta_price, cta_action, status, target_type, target_id,
+      target_reach, location_preference, pet_handler_preference, tokens_spent,
       billing_model, currency, country_code, unit_rate, budget_cap, spent_amount, pending_charge,
       total_billed, charge_threshold, placements, billing_status, payment_method_id,
       impressions, views, clicks, created_at
     )
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
     ON CONFLICT (id) DO UPDATE SET
       owner_id=EXCLUDED.owner_id,
       title=EXCLUDED.title, advertiser_name=EXCLUDED.advertiser_name,
       advertiser_avatar=EXCLUDED.advertiser_avatar, ad_type=EXCLUDED.ad_type,
       media_url=EXCLUDED.media_url, caption=EXCLUDED.caption, category=EXCLUDED.category,
       sponsor_badge=EXCLUDED.sponsor_badge, cta_text=EXCLUDED.cta_text, cta_url=EXCLUDED.cta_url,
-      cta_price=EXCLUDED.cta_price, status=EXCLUDED.status, target_type=EXCLUDED.target_type, target_id=EXCLUDED.target_id,
+      cta_price=EXCLUDED.cta_price, cta_action=EXCLUDED.cta_action, status=EXCLUDED.status, target_type=EXCLUDED.target_type, target_id=EXCLUDED.target_id,
+      target_reach=EXCLUDED.target_reach, location_preference=EXCLUDED.location_preference,
+      pet_handler_preference=EXCLUDED.pet_handler_preference, tokens_spent=EXCLUDED.tokens_spent,
       billing_model=EXCLUDED.billing_model, currency=EXCLUDED.currency, country_code=EXCLUDED.country_code,
       unit_rate=EXCLUDED.unit_rate, budget_cap=EXCLUDED.budget_cap, spent_amount=EXCLUDED.spent_amount,
       pending_charge=EXCLUDED.pending_charge, total_billed=EXCLUDED.total_billed,
@@ -683,8 +780,11 @@ export async function upsertAdInDb(a: NonNullable<DatabaseSchema["ads"]>[string]
       impressions=EXCLUDED.impressions, views=EXCLUDED.views, clicks=EXCLUDED.clicks
   `, [
     a.id, a.ownerId || null, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
-    a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.ctaPrice || null, a.status,
+    a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.ctaPrice || null, a.ctaAction || null, a.status,
     a.targetType, a.targetId || null,
+    a.targetReach ?? 0, a.locationPreference || "country",
+    Array.isArray(a.petHandlerPreference) && a.petHandlerPreference.length > 0 ? a.petHandlerPreference : ["all"],
+    a.tokensSpent ?? 0,
     a.billingModel || "click", a.currency || "NGN", a.countryCode || "NG",
     a.unitRate ?? 50, a.budgetCap ?? 5000, a.spentAmount ?? 0, a.pendingCharge ?? 0,
     a.totalBilled ?? 0, a.chargeThreshold ?? 2500,

@@ -1,12 +1,24 @@
 import { Router, Request, Response } from "express";
 import crypto from "crypto";
 import rateLimit from "express-rate-limit";
-import { deleteRowFromDb, getDb, upsertAdInDb, upsertAdMetricsInDb, upsertNotificationInDb } from "../db";
+import {
+  debitUserTokensAtomic,
+  deleteRowFromDb,
+  getDb,
+  upsertAdInDb,
+  upsertAdMetricsInDb,
+  upsertNotificationInDb,
+} from "../db";
 import { query } from "../db/postgres";
 import { AdCampaign } from "../types";
-import { chargeSavedCardForAd, getCardForBilling, resolveCountryBilling } from "./payments";
+import {
+  chargeSavedCardForAd,
+  getCardForBilling,
+  resolveCountryBilling,
+  resolveRequestCountry,
+} from "./payments";
 import { optionalAuth, requireAuth } from "../middleware/auth";
-import { DEFAULT_AD_PRICING, getAdPricingConfig } from "../lib/adPricing";
+import { computeRequiredTokens, DEFAULT_AD_PRICING, getAdPricingConfig } from "../lib/adPricing";
 
 export const adsRouter = Router();
 
@@ -53,7 +65,7 @@ function isDuplicateEngagement(adId: string, eventType: string, viewerKey: strin
 }
 
 async function processAutoChargeIfNeeded(ad: AdCampaign, reason: "threshold" | "budget_completed" | "manual_settle") {
-  if (!ad.ownerId) return;
+  if (!ad.ownerId || Number(ad.tokensSpent || 0) > 0) return;
   const pending = Number(ad.pendingCharge || 0);
   const currency = ad.currency === "USD" ? "USD" : "NGN";
   const cfgMap = await getAdPricingConfig();
@@ -121,26 +133,34 @@ async function recordAdEngagement(
 
   let settledReason: "threshold" | "budget_completed" | null = null;
   if (!isOwnerViewer && ad.status === "active" && ad.ownerId) {
-    const model = ad.billingModel || "click";
-    if (model === eventType) {
-      const rate = Number(ad.unitRate || 0);
-      const budget = Number(ad.budgetCap || 0);
-      const currentSpent = Number(ad.spentAmount || 0);
-      const chargeIncrement = budget > 0 ? Math.min(rate, Math.max(0, budget - currentSpent)) : rate;
-
-      if (chargeIncrement > 0) {
-        ad.spentAmount = Number((currentSpent + chargeIncrement).toFixed(4));
-        ad.pendingCharge = Number(((ad.pendingCharge || 0) + chargeIncrement).toFixed(4));
-      }
-
-      const cfgMap = await getAdPricingConfig();
-      const threshold = Number(ad.chargeThreshold || cfgMap[ad.currency === "USD" ? "USD" : "NGN"].threshold);
-      if (budget > 0 && ad.spentAmount >= budget) {
+    if (Number(ad.tokensSpent || 0) > 0) {
+      // Prepaid token boosts stop cleanly once target estimated reach is achieved
+      if (ad.targetReach && ad.targetReach > 0 && ad.impressions >= ad.targetReach) {
         ad.status = "completed";
         ad.billingStatus = "completed";
-        settledReason = "budget_completed";
-      } else if ((ad.pendingCharge || 0) >= threshold) {
-        settledReason = "threshold";
+      }
+    } else {
+      const model = ad.billingModel || "click";
+      if (model === eventType) {
+        const rate = Number(ad.unitRate || 0);
+        const budget = Number(ad.budgetCap || 0);
+        const currentSpent = Number(ad.spentAmount || 0);
+        const chargeIncrement = budget > 0 ? Math.min(rate, Math.max(0, budget - currentSpent)) : rate;
+
+        if (chargeIncrement > 0) {
+          ad.spentAmount = Number((currentSpent + chargeIncrement).toFixed(4));
+          ad.pendingCharge = Number(((ad.pendingCharge || 0) + chargeIncrement).toFixed(4));
+        }
+
+        const cfgMap = await getAdPricingConfig();
+        const threshold = Number(ad.chargeThreshold || cfgMap[ad.currency === "USD" ? "USD" : "NGN"].threshold);
+        if (budget > 0 && ad.spentAmount >= budget) {
+          ad.status = "completed";
+          ad.billingStatus = "completed";
+          settledReason = "budget_completed";
+        } else if ((ad.pendingCharge || 0) >= threshold) {
+          settledReason = "threshold";
+        }
       }
     }
   }
@@ -156,16 +176,28 @@ async function recordAdEngagement(
   return ad;
 }
 
-// Get selectable pricing options for a country
-adsRouter.get("/pricing", async (req: Request, res: Response) => {
+// Get selectable pricing options & optional user token balance for the user's detected country
+adsRouter.get("/pricing", optionalAuth, async (req: Request, res: Response) => {
   try {
-    const countryCode = String(req.query.countryCode || "NG");
+    const countryCode = resolveRequestCountry(req, req.query.countryCode as string | undefined);
     const billing = resolveCountryBilling(countryCode);
     const cfgMap = await getAdPricingConfig();
+    let tokenBalance: number | undefined;
+    if (req.auth?.userId) {
+      const db = await getDb();
+      tokenBalance = Number(db.users?.[req.auth.userId]?.tokenBalance ?? 0);
+      try {
+        const balRes = await query("SELECT token_balance FROM users WHERE id = $1 LIMIT 1", [req.auth.userId]);
+        if (balRes.rows?.[0]?.token_balance !== undefined) {
+          tokenBalance = Number(balRes.rows[0].token_balance);
+        }
+      } catch {}
+    }
     res.json({
       countryCode: billing.countryCode,
       ...cfgMap[billing.currency],
       all: cfgMap,
+      ...(tokenBalance !== undefined ? { tokenBalance } : {}),
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to load ad pricing" });
@@ -215,6 +247,7 @@ adsRouter.get("/", async (req: Request, res: Response) => {
     let activeAds = Object.values(db.ads || {}).filter((a) => {
       if (a.status !== "active") return false;
       if (a.budgetCap && (a.spentAmount || 0) >= a.budgetCap) return false;
+      if (a.targetReach && a.targetReach > 0 && (a.impressions || 0) >= a.targetReach) return false;
       if (placement && Array.isArray(a.placements) && !a.placements.includes(placement)) {
         return false;
       }
@@ -234,13 +267,40 @@ adsRouter.get("/", async (req: Request, res: Response) => {
   }
 });
 
-// Creator Self-Serve Promote: boost a Product, Service, Event, or Video/Post using saved Paystack card
+const AD_ACTION_DEFAULT_LABELS: Record<
+  "like" | "follow" | "attend" | "book" | "order" | "message" | "visit_link",
+  string
+> = {
+  like: "❤️ Like Post",
+  follow: "➕ Follow Profile",
+  attend: "📅 Attend Event",
+  book: "🩺 Book Service",
+  order: "🛍️ Order Now",
+  message: "💬 Message",
+  visit_link: "🔗 Visit Link",
+};
+
+function sanitizeExternalUrl(raw: any): string | null {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (/^(https?:\/\/|tel:|mailto:)/i.test(s)) return s;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(s)) return `https://${s}`;
+  return null;
+}
+
+// Creator Self-Serve Promote: boost a Product, Service, Event, Post, or Profile with Boost Tokens
 adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Promise<any> => {
   try {
     const userId = req.auth!.userId;
     const {
       targetType,
       targetId,
+      ctaAction: rawCtaAction,
+      ctaUrl: rawCtaUrl,
+      targetReach: rawTargetReach,
+      locationScope,
+      locationPreference,
+      petHandlerPreference,
       billingModel,
       unitRate,
       budgetCap,
@@ -262,44 +322,100 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
       return res.status(400).json({ error: "targetType and targetId are required." });
     }
 
-    const validTypes = ["product", "service", "event", "post"];
+    const validTypes = ["product", "service", "event", "post", "profile"];
     if (!validTypes.includes(targetType)) {
-      return res.status(400).json({ error: "targetType must be product, service, event, or post." });
+      return res.status(400).json({ error: "targetType must be product, service, event, post, or profile." });
+    }
+
+    const validActions = ["like", "follow", "attend", "book", "order", "message", "visit_link"] as const;
+    type CtaActionType = (typeof validActions)[number];
+    const defaultActionByTarget: Record<string, CtaActionType> = {
+      post: "like",
+      profile: "follow",
+      event: "attend",
+      service: "book",
+      product: "order",
+    };
+    const ctaAction: CtaActionType = validActions.includes(rawCtaAction)
+      ? rawCtaAction
+      : defaultActionByTarget[targetType] || "message";
+
+    let resolvedVisitUrl: string | null = null;
+    if (ctaAction === "visit_link") {
+      resolvedVisitUrl = sanitizeExternalUrl(rawCtaUrl);
+      if (!resolvedVisitUrl) {
+        return res.status(400).json({ error: "Please enter a valid website URL for Visit Link." });
+      }
     }
 
     const db = await getDb();
     const user = db.users?.[userId];
 
-    // Enforce saved Paystack card before activating self-serve ad
-    const savedCard = await getCardForBilling(userId, paymentMethodId);
-    if (!savedCard) {
-      return res.status(402).json({
-        error: "Please add a payment card before launching a promotion.",
-        requiresCard: true,
-        code: "NO_SAVED_CARD",
-      });
-    }
-
-    const resolvedBilling = resolveCountryBilling(countryCode || savedCard.countryCode || "NG");
+    const detectedCountry = resolveRequestCountry(req, countryCode);
+    const resolvedBilling = resolveCountryBilling(detectedCountry);
     const cfgMap = await getAdPricingConfig();
     const pricing = cfgMap[resolvedBilling.currency];
-    const resolvedModel: "click" | "view" | "impression" =
+
+    const isTokenFlow = rawTargetReach !== undefined && Number(rawTargetReach) > 0;
+    let resolvedModel: "click" | "view" | "impression" =
       billingModel === "view" || billingModel === "impression" ? billingModel : "click";
-    const modelCfg = pricing.models[resolvedModel];
-    const minConfiguredRate = Math.min(...modelCfg.rates, modelCfg.defaultRate);
-    const requestedRate = Number(unitRate);
-    const resolvedRate =
-      Number.isFinite(requestedRate) && requestedRate >= minConfiguredRate
-        ? requestedRate
-        : modelCfg.defaultRate;
-    const minConfiguredBudget = Math.min(...pricing.budgets, pricing.budgets[0] || resolvedRate * 5);
-    const requestedBudget = Number(budgetCap);
-    const resolvedBudget = Math.max(
-      resolvedRate * 5,
-      Number.isFinite(requestedBudget) && requestedBudget >= minConfiguredBudget
-        ? requestedBudget
-        : pricing.budgets[1] || pricing.budgets[0]
-    );
+    let resolvedRate = pricing.models[resolvedModel].defaultRate;
+    let resolvedBudget = 0;
+    let savedCard: any = null;
+    let tokenCalc: ReturnType<typeof computeRequiredTokens> | null = null;
+    let cleanPetPrefs: string[] = Array.isArray(petHandlerPreference)
+      ? petHandlerPreference.map((s: any) => String(s).trim()).filter(Boolean)
+      : ["all"];
+    if (cleanPetPrefs.length === 0) cleanPetPrefs = ["all"];
+    const cleanLocationScope = String(
+      locationScope ||
+        (String(locationPreference || "").startsWith("state:") ? "state" : locationPreference) ||
+        "country"
+    )
+      .trim()
+      .toLowerCase();
+    const cleanLocationPreference = String(locationPreference || cleanLocationScope || "country")
+      .trim()
+      .slice(0, 200);
+
+    if (isTokenFlow) {
+      tokenCalc = computeRequiredTokens({
+        targetReach: Number(rawTargetReach),
+        locationScope: cleanLocationScope,
+        petPreferences: cleanPetPrefs,
+        tokensPer100Reach: pricing.tokensPer100Reach,
+      });
+      resolvedModel = "impression";
+      resolvedRate = 0;
+      resolvedBudget = 0;
+    } else {
+      // Legacy card-billing compatibility if paymentMethodId is supplied without targetReach
+      savedCard = await getCardForBilling(userId, paymentMethodId);
+      if (!savedCard) {
+        return res.status(402).json({
+          error: "Please specify estimated reach or add Boost Tokens before launching a promotion.",
+          requiresTokens: true,
+          code: "INSUFFICIENT_TOKENS",
+        });
+      }
+      const cardBilling = resolveCountryBilling(countryCode || savedCard.countryCode || detectedCountry);
+      const cardPricing = cfgMap[cardBilling.currency];
+      const modelCfg = cardPricing.models[resolvedModel];
+      const minConfiguredRate = Math.min(...modelCfg.rates, modelCfg.defaultRate);
+      const requestedRate = Number(unitRate);
+      resolvedRate =
+        Number.isFinite(requestedRate) && requestedRate >= minConfiguredRate
+          ? requestedRate
+          : modelCfg.defaultRate;
+      const minConfiguredBudget = Math.min(...cardPricing.budgets, cardPricing.budgets[0] || resolvedRate * 5);
+      const requestedBudget = Number(budgetCap);
+      resolvedBudget = Math.max(
+        resolvedRate * 5,
+        Number.isFinite(requestedBudget) && requestedBudget >= minConfiguredBudget
+          ? requestedBudget
+          : cardPricing.budgets[1] || cardPricing.budgets[0]
+      );
+    }
 
     let title = snapTitle || "Promoted Item";
     let advertiserName = snapAdvertiserName || user?.businessName || user?.clinicName || user?.name || "Animandler Creator";
@@ -313,7 +429,7 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
       "https://images.unsplash.com/photo-1583337130417-3346a1be7dee?w=800&fit=crop";
     let caption = snapCaption || "";
     let category = snapCategory || "Promoted";
-    let ctaText = snapCta || "View Details";
+    let ctaText = snapCta || AD_ACTION_DEFAULT_LABELS[ctaAction];
     let ctaPrice = snapPrice ? String(snapPrice) : undefined;
 
     if (targetType === "post") {
@@ -330,7 +446,21 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
         mediaUrl = post.videoUrl || post.imageUrl || mediaUrl;
         caption = post.caption || caption;
         category = "Promoted Post";
-        ctaText = snapCta || "Watch & Connect 🐾";
+      }
+    } else if (targetType === "profile") {
+      const animal = db.animals?.[targetId];
+      if (animal) {
+        if (animal.handlerId && animal.handlerId !== userId) {
+          return res.status(403).json({ error: "You can only promote your own profile." });
+        }
+        title = snapTitle || `${animal.name} (${animal.username || "Pet Profile"})`;
+        advertiserName = animal.name || advertiserName;
+        advertiserAvatar = animal.avatar || advertiserAvatar;
+        mediaUrl = animal.coverImage || animal.photos?.[0] || animal.avatar || mediaUrl;
+        caption = animal.bio || snapCaption || `${animal.breed || "Pet"} • ${animal.location || "Animandler"}`;
+        category = "Featured Profile";
+      } else if (String(targetId) !== userId) {
+        return res.status(403).json({ error: "You can only promote your own profile." });
       }
     } else if (targetType === "product") {
       const prod = db.products?.[targetId];
@@ -348,10 +478,10 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
         mediaUrl = prod.image || mediaUrl;
         caption = prod.description || caption;
         category = prod.category || "Pet Product";
-        ctaPrice = typeof prod.price === "number" ? `$${prod.price.toFixed(2)}` : String(prod.price);
-        ctaText = snapCta || `Shop Now • ${ctaPrice}`;
-      } else if (!ctaText || ctaText === "View Details") {
-        ctaText = ctaPrice ? `Shop Now • ${ctaPrice}` : "Shop Product 🛍️";
+        ctaPrice = `${prod.currency || pricing.symbol}${prod.price}`;
+        if (!snapCta && ctaAction === "order") {
+          ctaText = `🛍️ Order • ${ctaPrice}`;
+        }
       }
     } else if (targetType === "service") {
       const serv = db.services?.[targetId];
@@ -370,9 +500,9 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
         caption = serv.description || caption;
         category = serv.category || "Pet Service";
         ctaPrice = String(serv.price);
-        ctaText = snapCta || `Book Service • ${ctaPrice}`;
-      } else if (!ctaText || ctaText === "View Details") {
-        ctaText = ctaPrice ? `Book Service • ${ctaPrice}` : "Book Service 🩺";
+        if (!snapCta && ctaAction === "book") {
+          ctaText = `🩺 Book • ${ctaPrice}`;
+        }
       }
     } else if (targetType === "event") {
       const ev = db.events?.[targetId];
@@ -391,10 +521,31 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
         caption = `${ev.date || ""} • ${ev.location || ""}${ev.description ? ` — ${ev.description}` : ""}`;
         category = ev.category || "Pet Event";
         ctaPrice = String(ev.ticketPrice || "Free");
-        ctaText = snapCta || (ev.isPaid ? `Attend • ${ctaPrice}` : "Attend Event 📅");
-      } else if (!ctaText || ctaText === "View Details") {
-        ctaText = "Attend Event 📅";
+        if (!snapCta && ctaAction === "attend") {
+          ctaText = ev.isPaid ? `📅 Attend • ${ctaPrice}` : "📅 Attend Event";
+        }
       }
+    }
+
+    const adId = `ad_boost_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    let updatedTokenBalance: number | undefined;
+    if (tokenCalc) {
+      const debitRes = await debitUserTokensAtomic({
+        userId,
+        tokens: tokenCalc.requiredTokens,
+        adId,
+        description: `Boosted "${title}" (Reach ${tokenCalc.targetReach.toLocaleString()})`,
+      });
+      if (!debitRes.ok) {
+        return res.status(402).json({
+          error: `You need ${tokenCalc.requiredTokens.toLocaleString()} Boost Tokens (current balance: ${debitRes.tokenBalance.toLocaleString()}).`,
+          requiresTokens: true,
+          code: "INSUFFICIENT_TOKENS",
+          requiredTokens: tokenCalc.requiredTokens,
+          tokenBalance: debitRes.tokenBalance,
+        });
+      }
+      updatedTokenBalance = debitRes.tokenBalance;
     }
 
     const cleanPlacements: ("feed" | "explore")[] =
@@ -403,7 +554,7 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
         : ["feed", "explore"];
 
     const newAd: AdCampaign = {
-      id: `ad_boost_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      id: adId,
       ownerId: userId,
       title,
       advertiserName,
@@ -414,11 +565,16 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
       category,
       sponsorBadge: "Promoted",
       ctaText,
-      ctaUrl: `animandler://${targetType}/${targetId}`,
+      ctaUrl: resolvedVisitUrl || `animandler://${targetType}/${targetId}`,
       ctaPrice,
+      ctaAction,
       status: "active",
       targetType,
       targetId: String(targetId),
+      targetReach: tokenCalc?.targetReach,
+      locationPreference: cleanLocationPreference,
+      petHandlerPreference: cleanPetPrefs,
+      tokensSpent: tokenCalc?.requiredTokens || 0,
       billingModel: resolvedModel,
       currency: resolvedBilling.currency,
       countryCode: resolvedBilling.countryCode,
@@ -430,7 +586,7 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
       chargeThreshold: pricing.threshold,
       placements: cleanPlacements.length > 0 ? cleanPlacements : ["feed", "explore"],
       billingStatus: "ok",
-      paymentMethodId: savedCard.id,
+      paymentMethodId: savedCard?.id,
       impressions: 0,
       views: 0,
       clicks: 0,
@@ -445,7 +601,9 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
       userId,
       type: "system" as const,
       title: "Promotion Live 🚀",
-      message: `"${title}" is now boosted across ${newAd.placements?.join(" & ")} (${pricing.symbol}${resolvedRate}/${resolvedModel}).`,
+      message: tokenCalc
+        ? `"${title}" is live across ${newAd.placements?.join(" & ")} (Est. reach: ${tokenCalc.targetReach.toLocaleString()}, ${tokenCalc.requiredTokens.toLocaleString()} tokens).`
+        : `"${title}" is now boosted across ${newAd.placements?.join(" & ")} (${pricing.symbol}${resolvedRate}/${resolvedModel}).`,
       timestamp: "Just now",
       read: false,
     };
@@ -454,7 +612,11 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
 
     await upsertAdInDb(newAd);
     await upsertNotificationInDb(promoNotif);
-    res.status(201).json({ success: true, ad: newAd });
+    res.status(201).json({
+      success: true,
+      ad: newAd,
+      ...(updatedTokenBalance !== undefined ? { tokenBalance: updatedTokenBalance } : {}),
+    });
   } catch (err: any) {
     console.error("Failed to create user promotion:", err);
     res.status(500).json({ error: err.message || "Failed to launch promotion" });

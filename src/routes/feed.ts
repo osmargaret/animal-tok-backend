@@ -72,6 +72,7 @@ export function createFeedRouter(io: Server) {
         .filter((a) => {
           if (a.status !== "active") return false;
           if (a.budgetCap && (a.spentAmount || 0) >= a.budgetCap) return false;
+          if (a.targetReach && a.targetReach > 0 && (a.impressions || 0) >= a.targetReach) return false;
           if (Array.isArray(a.placements) && !a.placements.includes("feed")) return false;
           return true;
         })
@@ -108,6 +109,10 @@ export function createFeedRouter(io: Server) {
             sponsorBadge: ad.sponsorBadge || "Promoted",
             ctaText: ad.ctaText || "Learn More",
             ctaUrl: ad.ctaUrl,
+            ctaAction: ad.ctaAction,
+            targetReach: ad.targetReach,
+            locationPreference: ad.locationPreference,
+            petHandlerPreference: ad.petHandlerPreference,
             category: ad.category,
             likesCount: ad.impressions || 0,
             commentsCount: ad.clicks || 0,

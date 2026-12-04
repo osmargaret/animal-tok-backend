@@ -38,6 +38,7 @@ const mockTables = {
       business_name: "Alex Grooming Co",
       clinic_name: null,
       specialization: null,
+      token_balance: 0,
       created_at: new Date().toISOString(),
     },
     {
@@ -183,6 +184,7 @@ const mockTables = {
   payment_cards: [],
   ad_charges: [],
   platform_settings: [],
+  token_transactions: [],
 };
 
 function handleSql(text, params = []) {
@@ -203,6 +205,55 @@ function handleSql(text, params = []) {
   }
   if (clean.startsWith("SELECT * FROM payment_cards")) {
     return { rows: mockTables.payment_cards.filter((c) => c.user_id === params[0]) };
+  }
+  if (clean.startsWith("SELECT token_balance FROM users")) {
+    const u = mockTables.users.find((r) => r.id === params[0]);
+    return { rows: u ? [{ token_balance: u.token_balance || 0 }] : [], rowCount: u ? 1 : 0 };
+  }
+  if (clean.startsWith("UPDATE users SET token_balance = COALESCE(token_balance, 0) +")) {
+    const u = mockTables.users.find((r) => r.id === params[0]);
+    if (!u) return { rows: [], rowCount: 0 };
+    u.token_balance = Number(u.token_balance || 0) + Number(params[1] || 0);
+    return { rows: [{ token_balance: u.token_balance }], rowCount: 1 };
+  }
+  if (clean.startsWith("UPDATE users SET token_balance = COALESCE(token_balance, 0) -")) {
+    const u = mockTables.users.find((r) => r.id === params[0]);
+    const cost = Number(params[1] || 0);
+    if (!u || Number(u.token_balance || 0) < cost) return { rows: [], rowCount: 0 };
+    u.token_balance = Number(u.token_balance || 0) - cost;
+    return { rows: [{ token_balance: u.token_balance }], rowCount: 1 };
+  }
+  if (clean.startsWith("SELECT * FROM token_transactions")) {
+    return { rows: mockTables.token_transactions.filter((t) => t.user_id === params[0]) };
+  }
+  if (clean.startsWith("INSERT INTO token_transactions")) {
+    if (clean.includes("ON CONFLICT (reference)")) {
+      const reference = params[5];
+      if (mockTables.token_transactions.some((t) => t.reference === reference)) {
+        return { rows: [], rowCount: 0 };
+      }
+      const rec = {
+        id: params[0],
+        user_id: params[1],
+        type: "purchase",
+        tokens: Number(params[2]),
+        amount: Number(params[3]),
+        currency: params[4] || "NGN",
+        reference,
+        description: params[6],
+      };
+      mockTables.token_transactions.push(rec);
+      return { rows: [{ id: rec.id }], rowCount: 1 };
+    }
+    mockTables.token_transactions.push({
+      id: params[0],
+      user_id: params[1],
+      type: "boost_spend",
+      tokens: Number(params[2]),
+      ad_id: params[3],
+      description: params[4],
+    });
+    return { rows: [], rowCount: 1 };
   }
   if (clean.startsWith("SELECT * FROM ")) {
     const m = clean.match(/^SELECT \* FROM (\w+)/i);
@@ -234,13 +285,18 @@ function handleSql(text, params = []) {
       cta_text: params[10],
       cta_url: params[11],
       cta_price: params[12],
-      status: params[13],
-      target_type: params[14],
-      target_id: params[15],
-      impressions: params[28] || 0,
-      views: params[29] || 0,
-      clicks: params[30] || 0,
-      created_at: params[31] || new Date().toISOString(),
+      cta_action: params[13],
+      status: params[14],
+      target_type: params[15],
+      target_id: params[16],
+      target_reach: params[17] || 0,
+      location_preference: params[18] || "country",
+      pet_handler_preference: params[19] || ["all"],
+      tokens_spent: params[20] || 0,
+      impressions: params[33] || 0,
+      views: params[34] || 0,
+      clicks: params[35] || 0,
+      created_at: params[36] || new Date().toISOString(),
     };
     const idx = mockTables.ads.findIndex((a) => a.id === row.id);
     if (idx >= 0) mockTables.ads[idx] = { ...mockTables.ads[idx], ...row };
@@ -613,6 +669,152 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
       delete require.cache[paymentsPath];
       if (payServer) await new Promise((resolve) => payServer.close(resolve));
     }
+  });
+
+  it("auto-detects country currency, credits boost tokens idempotently via Paystack, and launches reach/location/action boosts", async () => {
+    // 1. GeoIP header auto-detects US vs NG currency without manual currency picker
+    const ngPrice = await (await fetch(`${base}/ads/pricing`, { headers: { "cf-ipcountry": "NG" } })).json();
+    assert.equal(ngPrice.currency, "NGN");
+    assert.equal(ngPrice.tokenPrice, 25);
+
+    const usPrice = await (await fetch(`${base}/ads/pricing`, { headers: { "cf-ipcountry": "US" } })).json();
+    assert.equal(usPrice.currency, "USD");
+    assert.equal(usPrice.tokenPrice, 0.05);
+
+    // 2. Reject visit_link without URL (400) and reject boost when token balance is insufficient (402)
+    const noUrlRes = await fetch(`${base}/ads/promote`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetType: "post",
+        targetId: "p_new",
+        ctaAction: "visit_link",
+        targetReach: 1000,
+      }),
+    });
+    assert.equal(noUrlRes.status, 400);
+
+    const needTokRes = await fetch(`${base}/ads/promote`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetType: "profile",
+        targetId: "a_1",
+        ctaAction: "follow",
+        targetReach: 1000,
+        locationScope: "state",
+        locationPreference: "state:Edo|Benin City,Ekpoma",
+        petHandlerPreference: ["cats", "dogs"],
+        placements: ["feed", "explore"],
+      }),
+    });
+    assert.equal(needTokRes.status, 402);
+    const needTokJson = await needTokRes.json();
+    assert.equal(needTokJson.requiresTokens, true);
+    assert.equal(needTokJson.requiredTokens, 115);
+
+    // 3. Purchase 200 Boost Tokens via Paystack (auto NGN) & verify idempotently
+    const express = require(path.join(backendRoot, "node_modules/express"));
+    const prevPaystackSecret = process.env.PAYSTACK_SECRET;
+    const origFetch = global.fetch;
+    const paymentsPath = path.join(backendRoot, "dist/routes/payments.js");
+    delete require.cache[paymentsPath];
+    process.env.PAYSTACK_SECRET = "sk_test_mock_secret_tokens";
+    let initPayload = null;
+    global.fetch = async (url, init) => {
+      if (String(url).includes("/transaction/initialize")) {
+        initPayload = JSON.parse(String(init?.body || "{}"));
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: { authorization_url: "https://checkout.paystack.com/tok_1", reference: "tok_ref_abc" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (String(url).includes("/transaction/verify/tok_ref_abc")) {
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: {
+              status: "success",
+              amount: 500000,
+              currency: "NGN",
+              metadata: { type: "token_topup", userId: "u_1", tokens: 200, preferredCurrency: "NGN" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return origFetch(url, init);
+    };
+
+    let payServer;
+    try {
+      const { paymentsRouter: freshPaymentsRouter } = require(paymentsPath);
+      const payApp = express();
+      payApp.use(express.json());
+      payApp.use("/payments", freshPaymentsRouter);
+      payServer = http.createServer(payApp);
+      await new Promise((resolve) => payServer.listen(0, "127.0.0.1", resolve));
+      const payPort = payServer.address().port;
+
+      const topUpInit = await (await origFetch(`http://127.0.0.1:${payPort}/payments/tokens/initialize`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userToken}`,
+          "Content-Type": "application/json",
+          "cf-ipcountry": "NG",
+        },
+        body: JSON.stringify({ tokens: 200, email: "alex@example.com" }),
+      })).json();
+      assert.equal(topUpInit.currency, "NGN");
+      assert.equal(topUpInit.amount, 5000);
+      assert.equal(initPayload.amount, 500000);
+
+      // Verify twice: second call must not double-credit tokens
+      const v1 = await (await origFetch(`http://127.0.0.1:${payPort}/payments/tokens/verify/tok_ref_abc`, {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })).json();
+      assert.equal(v1.credited, true);
+      assert.equal(v1.tokenBalance, 200);
+
+      const v2 = await (await origFetch(`http://127.0.0.1:${payPort}/payments/tokens/verify/tok_ref_abc`, {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })).json();
+      assert.equal(v2.credited, false);
+      assert.equal(v2.tokenBalance, 200);
+    } finally {
+      global.fetch = origFetch;
+      if (prevPaystackSecret === undefined) delete process.env.PAYSTACK_SECRET;
+      else process.env.PAYSTACK_SECRET = prevPaystackSecret;
+      delete require.cache[paymentsPath];
+      if (payServer) await new Promise((resolve) => payServer.close(resolve));
+    }
+
+    // 4. Launch Edo state/city Profile boost with Follow objective & Watch video boost
+    const launchRes = await fetch(`${base}/ads/promote`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetType: "profile",
+        targetId: "a_1",
+        ctaAction: "follow",
+        targetReach: 1000,
+        locationScope: "state",
+        locationPreference: "state:Edo|Benin City,Ekpoma",
+        petHandlerPreference: ["cats", "dogs"],
+        placements: ["feed", "explore"],
+      }),
+    });
+    assert.equal(launchRes.status, 201);
+    const launchJson = await launchRes.json();
+    assert.equal(launchJson.ad.ctaAction, "follow");
+    assert.equal(launchJson.ad.targetReach, 1000);
+    assert.equal(launchJson.ad.locationPreference, "state:Edo|Benin City,Ekpoma");
+    assert.deepEqual(launchJson.ad.petHandlerPreference, ["cats", "dogs"]);
+    assert.equal(launchJson.ad.tokensSpent, 115);
+    assert.equal(launchJson.tokenBalance, 85);
   });
 });
 

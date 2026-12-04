@@ -17,6 +17,9 @@ export interface CurrencyAdPricing {
   threshold: number;
   minCharge: number;
   budgets: number[];
+  tokenPrice: number;
+  tokensPer100Reach: number;
+  tokenPacks: number[];
   models: Record<BillingModelKey, AdModelPricing>;
 }
 
@@ -30,6 +33,9 @@ export const DEFAULT_AD_PRICING: AdPricingConfigMap = {
     threshold: 2500,
     minCharge: 100,
     budgets: [2500, 5000, 10000, 25000],
+    tokenPrice: 25,
+    tokensPer100Reach: 10,
+    tokenPacks: [100, 250, 500, 1000],
     models: {
       click: {
         label: "Pay Per Click (CPC)",
@@ -58,6 +64,9 @@ export const DEFAULT_AD_PRICING: AdPricingConfigMap = {
     threshold: 10,
     minCharge: 1,
     budgets: [10, 25, 50, 100],
+    tokenPrice: 0.05,
+    tokensPer100Reach: 10,
+    tokenPacks: [100, 250, 500, 1000],
     models: {
       click: {
         label: "Pay Per Click (CPC)",
@@ -135,12 +144,42 @@ function normalizeCurrencyBlock(raw: any, fallback: CurrencyAdPricing): Currency
     threshold: positiveOr(raw?.threshold, fallback.threshold),
     minCharge: positiveOr(raw?.minCharge, fallback.minCharge),
     budgets: positiveNumbers(raw?.budgets, fallback.budgets),
+    tokenPrice: positiveOr(raw?.tokenPrice, fallback.tokenPrice),
+    tokensPer100Reach: Math.max(1, Math.round(positiveOr(raw?.tokensPer100Reach, fallback.tokensPer100Reach))),
+    tokenPacks: positiveNumbers(raw?.tokenPacks, fallback.tokenPacks).map((n) => Math.max(1, Math.round(n))),
     models: {
       click: normalizeModel(raw?.models?.click, fallback.models.click),
       view: normalizeModel(raw?.models?.view, fallback.models.view),
       impression: normalizeModel(raw?.models?.impression, fallback.models.impression),
     },
   };
+}
+
+export function computeRequiredTokens(params: {
+  targetReach: number;
+  locationScope?: string;
+  petPreferences?: string[];
+  tokensPer100Reach?: number;
+}): {
+  targetReach: number;
+  baseTokens: number;
+  locationMultiplier: number;
+  audienceMultiplier: number;
+  requiredTokens: number;
+} {
+  const cleanReach = Math.min(1_000_000, Math.max(100, Math.round(Number(params.targetReach) || 500)));
+  const per100 = Math.max(1, Number(params.tokensPer100Reach || 10));
+  const baseTokens = Math.max(1, Math.ceil((cleanReach / 100) * per100));
+  const loc = String(params.locationScope || "country").toLowerCase();
+  const locationMultiplier = loc === "global" ? 1.25 : loc === "city" ? 1.1 : 1.0;
+  const prefs = Array.isArray(params.petPreferences) ? params.petPreferences : ["all"];
+  const hasFocusedPets = prefs.length > 0 && !(prefs.length === 1 && prefs[0] === "all");
+  const audienceMultiplier = hasFocusedPets ? 1.15 : 1.0;
+  const requiredTokens = Math.max(
+    1,
+    Math.ceil(baseTokens * locationMultiplier * audienceMultiplier)
+  );
+  return { targetReach: cleanReach, baseTokens, locationMultiplier, audienceMultiplier, requiredTokens };
 }
 
 export function normalizeAdPricingMap(raw: any): AdPricingConfigMap {

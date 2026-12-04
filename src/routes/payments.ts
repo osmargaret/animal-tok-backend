@@ -1,7 +1,7 @@
 import { Router, Request, Response } from "express";
 import crypto from "crypto";
 import { query } from "../db/postgres";
-import { getDb, upsertAuditLogInDb, upsertNotificationInDb } from "../db";
+import { creditUserTokensIdempotent, getDb, upsertAuditLogInDb, upsertNotificationInDb } from "../db";
 import { SavedPaymentCard } from "../types";
 import { requireAuth } from "../middleware/auth";
 import { getAdPricingConfig } from "../lib/adPricing";
@@ -41,6 +41,34 @@ export function resolveCountryBilling(countryCode?: string): {
     verifyAmount: 1, // $1.00 international Paystack card verification charge
     thresholdAmount: 10, // $10.00 auto-charge threshold
   };
+}
+
+/**
+ * Automatically detects the caller's country from proxy GeoIP headers or device locale hint.
+ */
+export function resolveRequestCountry(req: Request, explicitCountry?: string): string {
+  const geoHeaders = [
+    req.headers["cf-ipcountry"],
+    req.headers["x-vercel-ip-country"],
+    req.headers["x-country-code"],
+    req.headers["fly-client-country"],
+  ];
+  for (const raw of geoHeaders) {
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    const code = String(val || "").trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(code) && code !== "XX" && code !== "T1") {
+      return code;
+    }
+  }
+  const explicit = String(explicitCountry || "").trim().toUpperCase();
+  if (explicit) {
+    return explicit === "NIGERIA" ? "NG" : explicit.slice(0, 8);
+  }
+  const acceptLang = String(req.headers["accept-language"] || "").toUpperCase();
+  if (acceptLang.includes("-NG") || acceptLang.includes("_NG")) {
+    return "NG";
+  }
+  return "NG";
 }
 
 export function sanitizeCard(c: SavedPaymentCard) {
@@ -412,7 +440,192 @@ paymentsRouter.delete("/cards/:id", requireAuth, async (req: Request, res: Respo
 });
 
 /**
- * Initialize a Paystack payment session
+ * Fetch authenticated user's Boost Token wallet balance & local currency token packs
+ * GET /api/payments/tokens
+ */
+paymentsRouter.get("/tokens", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const userId = req.auth!.userId;
+    const countryCode = resolveRequestCountry(req, req.query?.countryCode as string | undefined);
+    const billing = resolveCountryBilling(countryCode);
+    const cfgMap = await getAdPricingConfig();
+    const pricing = cfgMap[billing.currency];
+
+    const balRes = await query("SELECT token_balance FROM users WHERE id = $1 LIMIT 1", [userId]);
+    const db = await getDb();
+    const tokenBalance = Number(
+      balRes.rows?.[0]?.token_balance ?? db.users?.[userId]?.tokenBalance ?? 0
+    );
+
+    const txRes = await query(
+      "SELECT * FROM token_transactions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 25",
+      [userId]
+    ).catch(() => ({ rows: [] as any[] }));
+
+    res.json({
+      tokenBalance,
+      countryCode: billing.countryCode,
+      currency: billing.currency,
+      symbol: pricing.symbol,
+      tokenPrice: pricing.tokenPrice,
+      tokensPer100Reach: pricing.tokensPer100Reach,
+      tokenPacks: pricing.tokenPacks,
+      transactions: (txRes.rows || []).map((r: any) => ({
+        id: r.id,
+        type: r.type,
+        tokens: Number(r.tokens),
+        amount: Number(r.amount || 0),
+        currency: r.currency,
+        reference: r.reference,
+        adId: r.ad_id,
+        description: r.description,
+        createdAt: r.created_at,
+      })),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to fetch token wallet" });
+  }
+});
+
+/**
+ * Initialize a Paystack Checkout to purchase Boost Tokens in the user's country currency
+ * POST /api/payments/tokens/initialize
+ */
+paymentsRouter.post("/tokens/initialize", requireAuth, async (req: Request, res: Response) => {
+  try {
+    if (!PAYSTACK_SECRET) {
+      return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
+    }
+    const userId = req.auth!.userId;
+    const db = await getDb();
+    const email = String(req.body?.email || db.users?.[userId]?.email || "").trim();
+    const requestedTokens = Math.round(Number(req.body?.tokens || 0));
+    const callback_url = req.body?.callback_url;
+
+    if (!email) {
+      return res.status(400).json({ status: false, error: "Email is required to purchase tokens." });
+    }
+    if (!Number.isFinite(requestedTokens) || requestedTokens < 10 || requestedTokens > 100_000) {
+      return res.status(400).json({ status: false, error: "Select between 10 and 100,000 tokens." });
+    }
+
+    const countryCode = resolveRequestCountry(req, req.body?.countryCode);
+    const billing = resolveCountryBilling(countryCode);
+    const cfgMap = await getAdPricingConfig();
+    const pricing = cfgMap[billing.currency];
+    const totalAmount = Number((requestedTokens * pricing.tokenPrice).toFixed(2));
+    const reference = `TOK_${Date.now()}_${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    const attemptInit = async (currency: "NGN" | "USD", amountUnits: number) => {
+      const payload: Record<string, any> = {
+        email,
+        amount: Math.max(100, Math.round(amountUnits * 100)),
+        currency,
+        reference,
+        metadata: {
+          type: "token_topup",
+          userId: String(userId),
+          tokens: requestedTokens,
+          countryCode: billing.countryCode,
+          preferredCurrency: billing.currency,
+          unitPrice: pricing.tokenPrice,
+        },
+      };
+      if (callback_url) payload.callback_url = callback_url;
+
+      const psRes = await fetch("https://api.paystack.co/transaction/initialize", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${PAYSTACK_SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      return psRes.json();
+    };
+
+    let initRes = await attemptInit(billing.currency, totalAmount);
+    if (!initRes?.status && billing.currency === "USD") {
+      initRes = await attemptInit("NGN", Math.max(100, Math.round(totalAmount * USD_TO_NGN_RATE)));
+    }
+    if (!initRes?.status || !initRes?.data?.authorization_url) {
+      return res.status(400).json({
+        status: false,
+        error: initRes?.message || "Could not initialize Paystack token purchase.",
+      });
+    }
+
+    res.json({
+      status: true,
+      authorization_url: initRes.data.authorization_url,
+      reference: initRes.data.reference || reference,
+      tokens: requestedTokens,
+      amount: totalAmount,
+      currency: billing.currency,
+      symbol: pricing.symbol,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: false, error: err.message || "Failed to initialize token purchase" });
+  }
+});
+
+/**
+ * Verify a completed Paystack Token Top-Up and credit the user's token_balance idempotently
+ * GET /api/payments/tokens/verify/:reference
+ */
+paymentsRouter.get("/tokens/verify/:reference", requireAuth, async (req: Request, res: Response) => {
+  try {
+    if (!PAYSTACK_SECRET) {
+      return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
+    }
+    const reference = String(req.params.reference || "").trim();
+    const userId = req.auth!.userId;
+    if (!reference) {
+      return res.status(400).json({ status: false, error: "Reference is required." });
+    }
+
+    const psRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+      headers: { Authorization: `Bearer ${PAYSTACK_SECRET}` },
+    });
+    const psData = await psRes.json();
+    if (!psRes.ok || !psData?.status || psData?.data?.status !== "success") {
+      return res.status(400).json({
+        status: false,
+        error: psData?.data?.gateway_response || psData?.message || "Token payment is not completed yet.",
+      });
+    }
+
+    const meta = psData?.data?.metadata || {};
+    if (meta.userId && String(meta.userId) !== userId) {
+      return res.status(403).json({ status: false, error: "This transaction belongs to another user." });
+    }
+
+    const tokens = Math.max(1, Math.round(Number(meta.tokens || 0)));
+    const amountPaid = Number(psData.data.amount || 0) / 100;
+    const txCurrency = String(psData.data.currency || meta.preferredCurrency || "NGN");
+
+    const result = await creditUserTokensIdempotent({
+      userId,
+      tokens,
+      amount: amountPaid,
+      currency: txCurrency,
+      reference,
+      description: `Added ${tokens.toLocaleString()} Boost Tokens (${txCurrency} ${amountPaid.toLocaleString()})`,
+    });
+
+    res.json({
+      status: true,
+      credited: result.credited,
+      addedTokens: tokens,
+      tokenBalance: result.tokenBalance,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: false, error: err.message || "Failed to verify token purchase" });
+  }
+});
+
+/**
+ * Initialize a Paystack Checkout session to purchase marketplace items (uses dynamic price)
  * POST /api/payments/initialize
  */
 paymentsRouter.post("/initialize", requireAuth, async (req: Request, res: Response) => {
@@ -580,6 +793,17 @@ paymentsRouter.post("/webhook", async (req: Request, res: Response) => {
         console.log(`💰 Paystack Webhook: Payment success for ref ${event.data?.reference}`);
         if (event.data?.metadata?.type === "card_link") {
           await saveVerifiedPaystackCard(event.data).catch(() => {});
+        } else if (event.data?.metadata?.type === "token_topup" && event.data?.metadata?.userId) {
+          const meta = event.data.metadata;
+          const tokens = Math.max(1, Math.round(Number(meta.tokens || 0)));
+          const amountPaid = Number(event.data.amount || 0) / 100;
+          await creditUserTokensIdempotent({
+            userId: String(meta.userId),
+            tokens,
+            amount: amountPaid,
+            currency: String(event.data.currency || meta.preferredCurrency || "NGN"),
+            reference: String(event.data.reference || ""),
+          }).catch(() => {});
         }
       }
       res.sendStatus(200);

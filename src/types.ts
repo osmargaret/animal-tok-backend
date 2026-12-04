@@ -15,6 +15,7 @@ export interface User {
   subscriptionPlan: 'free' | 'basic' | 'enterprise';
   animals: string[]; // Animal IDs
   pushToken?: string;
+  tokenBalance?: number;
   createdAt: string;
 }
 
@@ -217,9 +218,14 @@ export interface AdCampaign {
   ctaText: string;
   ctaUrl: string;
   ctaPrice?: string;
+  ctaAction?: 'like' | 'watch' | 'follow' | 'attend' | 'book' | 'order' | 'message' | 'visit_link';
   status: 'active' | 'paused' | 'completed';
-  targetType: 'external' | 'post' | 'product' | 'event' | 'service' | 'sound';
+  targetType: 'external' | 'post' | 'product' | 'event' | 'service' | 'profile' | 'sound';
   targetId?: string;
+  targetReach?: number;
+  locationPreference?: string;
+  petHandlerPreference?: string[];
+  tokensSpent?: number;
   billingModel?: 'click' | 'view' | 'impression';
   currency?: 'NGN' | 'USD';
   countryCode?: string;
