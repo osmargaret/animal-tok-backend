@@ -182,6 +182,7 @@ const mockTables = {
   team_members: [],
   payment_cards: [],
   ad_charges: [],
+  platform_settings: [],
 };
 
 function handleSql(text, params = []) {
@@ -253,6 +254,17 @@ function handleSql(text, params = []) {
       target.views = params[2];
       target.clicks = params[3];
     }
+    return { rows: [], rowCount: 1 };
+  }
+  if (clean.startsWith("SELECT value FROM platform_settings")) {
+    const row = mockTables.platform_settings.find((r) => r.key === "ad_pricing");
+    return { rows: row ? [{ value: row.value }] : [], rowCount: row ? 1 : 0 };
+  }
+  if (clean.startsWith("INSERT INTO platform_settings")) {
+    const val = typeof params[0] === "string" ? JSON.parse(params[0]) : params[0];
+    const idx = mockTables.platform_settings.findIndex((r) => r.key === "ad_pricing");
+    if (idx >= 0) mockTables.platform_settings[idx].value = val;
+    else mockTables.platform_settings.push({ key: "ad_pricing", value: val });
     return { rows: [], rowCount: 1 };
   }
   if (clean.startsWith("DELETE FROM ")) {
@@ -492,6 +504,115 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
     const evtJson = await evtRes.json();
     assert.equal(evtJson.currency, "₦");
     assert.equal(evtJson.ticketPrice, "₦5,000");
+  });
+
+  it("allows Admin to update live NGN/USD ad pricing, persists to platform_settings, and drives /ads/pricing & card holds", async () => {
+    const { invalidateAdPricingCache } = require(path.join(backendRoot, "dist/lib/adPricing.js"));
+
+    const getRes = await fetch(`${base}/admin/ads/pricing`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(getRes.status, 200);
+    const getJson = await getRes.json();
+    assert.equal(getJson.pricing.NGN.verifyAmount, 100);
+    assert.equal(getJson.pricing.USD.verifyAmount, 1);
+
+    sqlLog.length = 0;
+    const putRes = await fetch(`${base}/admin/ads/pricing`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        NGN: {
+          verifyAmount: 250,
+          threshold: 4000,
+          minCharge: 200,
+          budgets: [4000, 8000, 15000],
+          models: {
+            click: { rates: [40, 75, 120], defaultRate: 75 },
+          },
+        },
+        USD: {
+          verifyAmount: 2,
+          models: {
+            click: { rates: [0.08, 0.15, 0.3], defaultRate: 0.15 },
+          },
+        },
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.equal(putJson.success, true);
+    assert.equal(putJson.pricing.NGN.verifyAmount, 250);
+    assert.equal(putJson.pricing.NGN.models.click.defaultRate, 75);
+    assert.equal(putJson.pricing.NGN.models.view.defaultRate, 10);
+    assert.equal(putJson.pricing.USD.verifyAmount, 2);
+    assert.equal(sqlLog.some((q) => q.startsWith("INSERT INTO platform_settings")), true);
+    assert.equal(mockTables.platform_settings.length, 1);
+
+    // Clear in-memory cache so public GET /ads/pricing must reload from platform_settings
+    invalidateAdPricingCache();
+
+    const pubNg = await (await fetch(`${base}/ads/pricing?countryCode=NG`)).json();
+    assert.equal(pubNg.verifyAmount, 250);
+    assert.equal(pubNg.threshold, 4000);
+    assert.deepEqual(pubNg.budgets, [4000, 8000, 15000]);
+    assert.equal(pubNg.models.click.defaultRate, 75);
+    assert.equal(pubNg.all.USD.verifyAmount, 2);
+
+    const dashJson = await (
+      await fetch(`${base}/admin/dashboard`, { headers: { Authorization: `Bearer ${adminToken}` } })
+    ).json();
+    assert.equal(dashJson.adPricing.NGN.verifyAmount, 250);
+
+    // Verify POST /payments/cards/initialize sends updated verifyAmount (250 NGN => 25000 kobo) to Paystack
+    const express = require(path.join(backendRoot, "node_modules/express"));
+    const prevPaystackSecret = process.env.PAYSTACK_SECRET;
+    const origFetch = global.fetch;
+    const paymentsPath = path.join(backendRoot, "dist/routes/payments.js");
+    delete require.cache[paymentsPath];
+    process.env.PAYSTACK_SECRET = "sk_test_mock_secret_12345";
+    let capturedPaystackBody = null;
+    global.fetch = async (url, init) => {
+      if (String(url).startsWith("https://api.paystack.co/")) {
+        capturedPaystackBody = JSON.parse(String(init?.body || "{}"));
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: { authorization_url: "https://checkout.paystack.com/test_ref", reference: "ref_mock_1" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return origFetch(url, init);
+    };
+
+    let payServer;
+    try {
+      const { paymentsRouter: freshPaymentsRouter } = require(paymentsPath);
+      const payApp = express();
+      payApp.use(express.json());
+      payApp.use("/payments", freshPaymentsRouter);
+      payServer = http.createServer(payApp);
+      await new Promise((resolve) => payServer.listen(0, "127.0.0.1", resolve));
+      const payPort = payServer.address().port;
+
+      const cardInitRes = await origFetch(`http://127.0.0.1:${payPort}/payments/cards/initialize`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ countryCode: "NG", email: "alex@example.com" }),
+      });
+      assert.equal(cardInitRes.status, 200);
+      const cardInitJson = await cardInitRes.json();
+      assert.equal(cardInitJson.verifyAmount, 250);
+      assert.equal(capturedPaystackBody.amount, 25000);
+      assert.equal(capturedPaystackBody.currency, "NGN");
+    } finally {
+      global.fetch = origFetch;
+      if (prevPaystackSecret === undefined) delete process.env.PAYSTACK_SECRET;
+      else process.env.PAYSTACK_SECRET = prevPaystackSecret;
+      delete require.cache[paymentsPath];
+      if (payServer) await new Promise((resolve) => payServer.close(resolve));
+    }
   });
 });
 

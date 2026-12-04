@@ -6,65 +6,11 @@ import { query } from "../db/postgres";
 import { AdCampaign } from "../types";
 import { chargeSavedCardForAd, getCardForBilling, resolveCountryBilling } from "./payments";
 import { optionalAuth, requireAuth } from "../middleware/auth";
+import { DEFAULT_AD_PRICING, getAdPricingConfig } from "../lib/adPricing";
 
 export const adsRouter = Router();
 
-export const AD_PRICING_BY_CURRENCY = {
-  NGN: {
-    currency: "NGN" as const,
-    symbol: "₦",
-    threshold: 2500,
-    minCharge: 100,
-    budgets: [2500, 5000, 10000, 25000],
-    models: {
-      click: {
-        label: "Pay Per Click (CPC)",
-        description: "Debited only when someone taps to view or buy",
-        rates: [25, 50, 100],
-        defaultRate: 50,
-      },
-      view: {
-        label: "Pay Per Video View (CPV)",
-        description: "Debited when users watch your promoted video",
-        rates: [5, 10, 20],
-        defaultRate: 10,
-      },
-      impression: {
-        label: "Pay Per Impression",
-        description: "Broad reach across Home Feed & Explore",
-        rates: [3, 6, 12],
-        defaultRate: 6,
-      },
-    },
-  },
-  USD: {
-    currency: "USD" as const,
-    symbol: "$",
-    threshold: 10,
-    minCharge: 1,
-    budgets: [10, 25, 50, 100],
-    models: {
-      click: {
-        label: "Pay Per Click (CPC)",
-        description: "Debited only when someone taps to view or buy",
-        rates: [0.05, 0.10, 0.25],
-        defaultRate: 0.10,
-      },
-      view: {
-        label: "Pay Per Video View (CPV)",
-        description: "Debited when users watch your promoted video",
-        rates: [0.01, 0.02, 0.05],
-        defaultRate: 0.02,
-      },
-      impression: {
-        label: "Pay Per Impression",
-        description: "Broad reach across Home Feed & Explore",
-        rates: [0.005, 0.01, 0.025],
-        defaultRate: 0.01,
-      },
-    },
-  },
-};
+export const AD_PRICING_BY_CURRENCY = DEFAULT_AD_PRICING;
 
 // Dedupe ad metering per authenticated user (or strict IP+UA digest) + prevent concurrent threshold charges
 const recentEngagements = new Map<string, number>();
@@ -110,7 +56,8 @@ async function processAutoChargeIfNeeded(ad: AdCampaign, reason: "threshold" | "
   if (!ad.ownerId) return;
   const pending = Number(ad.pendingCharge || 0);
   const currency = ad.currency === "USD" ? "USD" : "NGN";
-  const pricing = AD_PRICING_BY_CURRENCY[currency];
+  const cfgMap = await getAdPricingConfig();
+  const pricing = cfgMap[currency];
   const threshold = Number(ad.chargeThreshold || pricing.threshold);
 
   const shouldCharge =
@@ -186,7 +133,8 @@ async function recordAdEngagement(
         ad.pendingCharge = Number(((ad.pendingCharge || 0) + chargeIncrement).toFixed(4));
       }
 
-      const threshold = Number(ad.chargeThreshold || AD_PRICING_BY_CURRENCY[ad.currency === "USD" ? "USD" : "NGN"].threshold);
+      const cfgMap = await getAdPricingConfig();
+      const threshold = Number(ad.chargeThreshold || cfgMap[ad.currency === "USD" ? "USD" : "NGN"].threshold);
       if (budget > 0 && ad.spentAmount >= budget) {
         ad.status = "completed";
         ad.billingStatus = "completed";
@@ -209,13 +157,19 @@ async function recordAdEngagement(
 }
 
 // Get selectable pricing options for a country
-adsRouter.get("/pricing", (req: Request, res: Response) => {
-  const countryCode = String(req.query.countryCode || "NG");
-  const billing = resolveCountryBilling(countryCode);
-  res.json({
-    countryCode: billing.countryCode,
-    ...AD_PRICING_BY_CURRENCY[billing.currency],
-  });
+adsRouter.get("/pricing", async (req: Request, res: Response) => {
+  try {
+    const countryCode = String(req.query.countryCode || "NG");
+    const billing = resolveCountryBilling(countryCode);
+    const cfgMap = await getAdPricingConfig();
+    res.json({
+      countryCode: billing.countryCode,
+      ...cfgMap[billing.currency],
+      all: cfgMap,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to load ad pricing" });
+  }
 });
 
 // Get creator's own campaigns + charge receipts
@@ -327,12 +281,25 @@ adsRouter.post("/promote", requireAuth, async (req: Request, res: Response): Pro
     }
 
     const resolvedBilling = resolveCountryBilling(countryCode || savedCard.countryCode || "NG");
-    const pricing = AD_PRICING_BY_CURRENCY[resolvedBilling.currency];
+    const cfgMap = await getAdPricingConfig();
+    const pricing = cfgMap[resolvedBilling.currency];
     const resolvedModel: "click" | "view" | "impression" =
       billingModel === "view" || billingModel === "impression" ? billingModel : "click";
     const modelCfg = pricing.models[resolvedModel];
-    const resolvedRate = Number(unitRate) > 0 ? Number(unitRate) : modelCfg.defaultRate;
-    const resolvedBudget = Math.max(resolvedRate * 5, Number(budgetCap) || pricing.budgets[1]);
+    const minConfiguredRate = Math.min(...modelCfg.rates, modelCfg.defaultRate);
+    const requestedRate = Number(unitRate);
+    const resolvedRate =
+      Number.isFinite(requestedRate) && requestedRate >= minConfiguredRate
+        ? requestedRate
+        : modelCfg.defaultRate;
+    const minConfiguredBudget = Math.min(...pricing.budgets, pricing.budgets[0] || resolvedRate * 5);
+    const requestedBudget = Number(budgetCap);
+    const resolvedBudget = Math.max(
+      resolvedRate * 5,
+      Number.isFinite(requestedBudget) && requestedBudget >= minConfiguredBudget
+        ? requestedBudget
+        : pricing.budgets[1] || pricing.budgets[0]
+    );
 
     let title = snapTitle || "Promoted Item";
     let advertiserName = snapAdvertiserName || user?.businessName || user?.clinicName || user?.name || "Animandler Creator";

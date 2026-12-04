@@ -18,6 +18,7 @@ import {
 import { query } from "../db/postgres";
 import { AuditLog } from "../types";
 import { requireAdmin, signAdminToken } from "../middleware/auth";
+import { DEFAULT_AD_PRICING, getAdPricingConfig, saveAdPricingConfig } from "../lib/adPricing";
 
 export const adminRouter = Router();
 
@@ -169,6 +170,7 @@ adminRouter.get("/dashboard", async (req: Request, res: Response) => {
     const totalAdImpressions = adsList.reduce((sum, a) => sum + (Number(a.impressions) || 0), 0);
     const totalAdClicks = adsList.reduce((sum, a) => sum + (Number(a.clicks) || 0), 0);
     const activeAdsCount = adsList.filter(a => a.status === 'active').length;
+    const adPricing = await getAdPricingConfig();
 
     res.json({
       stats: {
@@ -197,7 +199,8 @@ adminRouter.get("/dashboard", async (req: Request, res: Response) => {
       auditLogs: auditLogsList,
       ads: adsList,
       sounds: soundsList,
-      teamMembers
+      teamMembers,
+      adPricing,
     });
   } catch (err) {
     res.status(500).json({ error: "Failed to fetch admin dashboard stats" });
@@ -837,7 +840,32 @@ adminRouter.post("/ads/promote", async (req: Request, res: Response) => {
   }
 });
 
-// Update Ad Campaign (status, details)
+// Get Ad Pricing Configuration (NGN & USD)
+adminRouter.get("/ads/pricing", async (_req: Request, res: Response) => {
+  try {
+    const pricing = await getAdPricingConfig();
+    res.json({ pricing, defaults: DEFAULT_AD_PRICING });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to load ad pricing configuration" });
+  }
+});
+
+// Update Ad Pricing Configuration from Admin (NGN & USD rates, budgets, thresholds)
+adminRouter.put("/ads/pricing", async (req: Request, res: Response) => {
+  try {
+    const pricing = await saveAdPricingConfig(req.body);
+    await addAuditLog(
+      req.auth?.email || "System Admin",
+      "Updated Ad Pricing",
+      `Updated NGN (CPC ${pricing.NGN.models.click.defaultRate}, threshold ${pricing.NGN.threshold}) & USD (CPC ${pricing.USD.models.click.defaultRate}, threshold ${pricing.USD.threshold}) rates`
+    );
+    res.json({ success: true, pricing });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to update ad pricing configuration" });
+  }
+});
+
+// Update Ad Campaign (status, details, or campaign rate/budget)
 adminRouter.put("/ads/:id", async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
@@ -845,11 +873,37 @@ adminRouter.put("/ads/:id", async (req: Request, res: Response) => {
     if (!db.ads || !db.ads[id]) return res.status(404).json({ error: "Ad not found" });
 
     const ad = db.ads[id];
-    const allowed = ["title", "advertiserName", "advertiserAvatar", "adType", "mediaUrl", "caption", "category", "sponsorBadge", "ctaText", "ctaUrl", "ctaPrice", "targetType", "targetId", "status"];
+    const allowed = [
+      "title",
+      "advertiserName",
+      "advertiserAvatar",
+      "adType",
+      "mediaUrl",
+      "caption",
+      "category",
+      "sponsorBadge",
+      "ctaText",
+      "ctaUrl",
+      "ctaPrice",
+      "targetType",
+      "targetId",
+      "status",
+      "billingModel",
+      "currency",
+    ];
     for (const key of allowed) {
       if (req.body[key] !== undefined) {
         (ad as any)[key] = req.body[key];
       }
+    }
+    if (req.body.unitRate !== undefined && Number(req.body.unitRate) >= 0) {
+      ad.unitRate = Number(req.body.unitRate);
+    }
+    if (req.body.budgetCap !== undefined && Number(req.body.budgetCap) >= 0) {
+      ad.budgetCap = Number(req.body.budgetCap);
+    }
+    if (req.body.chargeThreshold !== undefined && Number(req.body.chargeThreshold) >= 0) {
+      ad.chargeThreshold = Number(req.body.chargeThreshold);
     }
     if (req.body.placements !== undefined) {
       ad.placements = normalizeAdminPlacements(req.body.placements);

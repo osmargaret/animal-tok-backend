@@ -4,6 +4,7 @@ import { query } from "../db/postgres";
 import { getDb, upsertAuditLogInDb, upsertNotificationInDb } from "../db";
 import { SavedPaymentCard } from "../types";
 import { requireAuth } from "../middleware/auth";
+import { getAdPricingConfig } from "../lib/adPricing";
 
 export const paymentsRouter = Router();
 
@@ -289,6 +290,8 @@ paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: 
     }
 
     const billing = resolveCountryBilling(countryCode);
+    const cfgMap = await getAdPricingConfig();
+    const verifyAmount = cfgMap[billing.currency]?.verifyAmount || billing.verifyAmount;
     const reference = `CARD_${Date.now()}_${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
 
     const attemptInit = async (currency: "NGN" | "USD", amountUnits: number) => {
@@ -320,9 +323,9 @@ paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: 
       return { ok: psRes.ok && Boolean(psData?.status), data: psData };
     };
 
-    let initRes = await attemptInit(billing.currency, billing.verifyAmount);
+    let initRes = await attemptInit(billing.currency, verifyAmount);
     if (!initRes.ok && billing.currency === "USD") {
-      initRes = await attemptInit("NGN", Math.max(100, Math.round(billing.verifyAmount * USD_TO_NGN_RATE)));
+      initRes = await attemptInit("NGN", Math.max(100, Math.round(verifyAmount * USD_TO_NGN_RATE)));
     }
 
     if (!initRes.ok) {
@@ -335,7 +338,7 @@ paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: 
       reference: initRes.data.data?.reference || reference,
       currency: billing.currency,
       countryCode: billing.countryCode,
-      verifyAmount: billing.verifyAmount,
+      verifyAmount,
     });
   } catch (err: any) {
     res.status(500).json({ status: false, error: err.message || "Card initialization failed" });

@@ -415,5 +415,14 @@ export async function runMigrations() {
     )
   `);
 
+  // Platform-wide settings (e.g., admin-configured ad pricing)
+  await query(`
+    CREATE TABLE IF NOT EXISTS platform_settings (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   console.log("✅ Neon Postgres migrations complete.");
 }
