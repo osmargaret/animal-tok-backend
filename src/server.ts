@@ -89,7 +89,10 @@ io.on("connection", (socket) => {
   });
 
   socket.on("leave_user", (userId: string) => {
-    socket.leave(`user_${userId}`);
+    if (!userId) return;
+    if (socket.data.userId === userId || socket.data.isAdmin) {
+      socket.leave(`user_${userId}`);
+    }
   });
 
   socket.on("join_profile", (profileId: string) => {

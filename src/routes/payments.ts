@@ -8,13 +8,11 @@ import { getAdPricingConfig } from "../lib/adPricing";
 
 export const paymentsRouter = Router();
 
-const PAYSTACK_SECRET = (
-  process.env.PAYSTACK_SECRET ||
-  process.env.PAYSTACK_SECRET_KEY ||
-  ""
-).trim();
+function paystackSecret(): string {
+  return (process.env.PAYSTACK_SECRET || process.env.PAYSTACK_SECRET_KEY || "").trim();
+}
 
-if (!PAYSTACK_SECRET) {
+if (!paystackSecret()) {
   console.warn("⚠️ PAYSTACK_SECRET is not set. Card linking & payments are disabled until configured.");
 }
 
@@ -189,7 +187,7 @@ export async function chargeSavedCardForAd(params: {
   reason: string;
 }): Promise<{ ok: boolean; reference?: string; chargedAmount?: number; chargedCurrency?: string; error?: string }> {
   const { userId, adId, adTitle, amount, currency, paymentMethodId, reason } = params;
-  if (!PAYSTACK_SECRET) {
+  if (!paystackSecret()) {
     return { ok: false, error: "Paystack payment gateway is not configured." };
   }
   const card = await getCardForBilling(userId, paymentMethodId);
@@ -205,7 +203,7 @@ export async function chargeSavedCardForAd(params: {
     const res = await fetch("https://api.paystack.co/transaction/charge_authorization", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${PAYSTACK_SECRET}`,
+        Authorization: `Bearer ${paystackSecret()}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -306,7 +304,7 @@ paymentsRouter.get("/cards", requireAuth, async (req: Request, res: Response) =>
  */
 paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
     }
     const userId = req.auth!.userId;
@@ -342,7 +340,7 @@ paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: 
       const psRes = await fetch("https://api.paystack.co/transaction/initialize", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${PAYSTACK_SECRET}`,
+          Authorization: `Bearer ${paystackSecret()}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify(payload),
@@ -379,7 +377,7 @@ paymentsRouter.post("/cards/initialize", requireAuth, async (req: Request, res: 
  */
 paymentsRouter.get("/cards/verify/:reference", requireAuth, async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
     }
     const reference = String(req.params.reference || "").trim();
@@ -391,7 +389,7 @@ paymentsRouter.get("/cards/verify/:reference", requireAuth, async (req: Request,
     }
 
     const psRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
-      headers: { Authorization: `Bearer ${PAYSTACK_SECRET}` },
+      headers: { Authorization: `Bearer ${paystackSecret()}` },
     });
     const psData = await psRes.json();
 
@@ -493,7 +491,7 @@ paymentsRouter.get("/tokens", requireAuth, async (req: Request, res: Response) =
  */
 paymentsRouter.post("/tokens/initialize", requireAuth, async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
     }
     const userId = req.auth!.userId;
@@ -536,7 +534,7 @@ paymentsRouter.post("/tokens/initialize", requireAuth, async (req: Request, res:
       const psRes = await fetch("https://api.paystack.co/transaction/initialize", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${PAYSTACK_SECRET}`,
+          Authorization: `Bearer ${paystackSecret()}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify(payload),
@@ -575,7 +573,7 @@ paymentsRouter.post("/tokens/initialize", requireAuth, async (req: Request, res:
  */
 paymentsRouter.get("/tokens/verify/:reference", requireAuth, async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
     }
     const reference = String(req.params.reference || "").trim();
@@ -585,7 +583,7 @@ paymentsRouter.get("/tokens/verify/:reference", requireAuth, async (req: Request
     }
 
     const psRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
-      headers: { Authorization: `Bearer ${PAYSTACK_SECRET}` },
+      headers: { Authorization: `Bearer ${paystackSecret()}` },
     });
     const psData = await psRes.json();
     if (!psRes.ok || !psData?.status || psData?.data?.status !== "success") {
@@ -624,44 +622,88 @@ paymentsRouter.get("/tokens/verify/:reference", requireAuth, async (req: Request
   }
 });
 
+function checkoutCurrency(currency?: string): "NGN" | "USD" {
+  const raw = String(currency || "");
+  if (raw.includes("₦") || raw.toUpperCase().includes("NGN")) return "NGN";
+  return "USD";
+}
+
 /**
- * Initialize a Paystack Checkout session to purchase marketplace items (uses dynamic price)
+ * Initialize a Paystack Checkout session for one catalog product.
+ * The charged total is the stored unit price times quantity. The amount in the request is ignored.
  * POST /api/payments/initialize
  */
 paymentsRouter.post("/initialize", requireAuth, async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
     }
-    const { email, amount, currency, metadata, callback_url } = req.body;
-
-    if (!email || !amount) {
-      return res.status(400).json({
-        status: false,
-        error: "Email and amount are required",
-      });
+    const userId = req.auth!.userId;
+    const productId = String(req.body?.productId || "").trim();
+    const quantity = Math.round(Number(req.body?.quantity ?? 1));
+    if (!productId) {
+      return res.status(400).json({ status: false, error: "productId is required." });
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+      return res.status(400).json({ status: false, error: "Quantity must be between 1 and 99." });
     }
 
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ status: false, error: "Valid payment amount is required." });
+    const db = await getDb();
+    const product = db.products?.[productId];
+    if (!product) {
+      return res.status(404).json({ status: false, error: "Product not found." });
+    }
+    if (product.inStock === false) {
+      return res.status(400).json({ status: false, error: "This product is out of stock." });
+    }
+    if (product.approvalStatus && product.approvalStatus !== "approved") {
+      return res.status(400).json({ status: false, error: "This product is not available for purchase." });
     }
 
+    const unitAmount = Number(product.price);
+    if (!Number.isFinite(unitAmount) || unitAmount <= 0) {
+      return res.status(400).json({ status: false, error: "This product does not have a payable price." });
+    }
+    const numericAmount = Math.round(unitAmount * quantity * 100) / 100;
+    const chargeCurrency = checkoutCurrency(product.currency);
+    const buyer = db.users?.[userId];
+    const email = String(req.body?.email || buyer?.email || "").trim();
+    if (!email.includes("@")) {
+      return res.status(400).json({ status: false, error: "A billing email is required." });
+    }
+
+    const clientMeta = req.body?.metadata && typeof req.body.metadata === "object" ? req.body.metadata : {};
+    const callbackUrl = String(req.body?.callback_url || "");
     const subunitAmount = Math.round(numericAmount * 100);
 
     const payload: Record<string, any> = {
       email,
       amount: subunitAmount,
-      metadata: { ...(metadata || {}), customerId: req.auth!.userId },
+      currency: chargeCurrency,
+      metadata: {
+        type: "product_checkout",
+        customerId: userId,
+        userId,
+        productId: product.id,
+        sellerId: product.sellerId,
+        itemName: product.title,
+        quantity,
+        unitPrice: unitAmount,
+        currency: chargeCurrency,
+        orderId: String(clientMeta.orderId || "").slice(0, 80),
+        buyerName: String(clientMeta.buyerName || buyer?.name || "").slice(0, 80),
+        fulfillment: req.body?.fulfillment === "pickup" ? "pickup" : "delivery",
+      },
     };
 
-    if (currency) payload.currency = currency;
-    if (callback_url) payload.callback_url = callback_url;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(callbackUrl) && callbackUrl.length <= 500) {
+      payload.callback_url = callbackUrl;
+    }
 
     const paystackRes = await fetch("https://api.paystack.co/transaction/initialize", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${PAYSTACK_SECRET}`,
+        Authorization: `Bearer ${paystackSecret()}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
@@ -677,7 +719,7 @@ paymentsRouter.post("/initialize", requireAuth, async (req: Request, res: Respon
         const retryRes = await fetch("https://api.paystack.co/transaction/initialize", {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${PAYSTACK_SECRET}`,
+            Authorization: `Bearer ${paystackSecret()}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify(payload),
@@ -699,9 +741,9 @@ paymentsRouter.post("/initialize", requireAuth, async (req: Request, res: Respon
  * Verify a Paystack transaction
  * GET /api/payments/verify/:reference
  */
-paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => {
+paymentsRouter.get("/verify/:reference", requireAuth, async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.status(503).json({ status: false, error: "Paystack is not configured on the server." });
     }
     const { reference } = req.params;
@@ -712,7 +754,7 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
     const refStr = Array.isArray(reference) ? reference[0] : String(reference);
     const paystackRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(refStr)}`, {
       headers: {
-        Authorization: `Bearer ${PAYSTACK_SECRET}`,
+        Authorization: `Bearer ${paystackSecret()}`,
       },
     });
 
@@ -722,20 +764,26 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
       return res.status(400).json(data);
     }
 
+    const ownerId = String(data.data?.metadata?.customerId || data.data?.metadata?.userId || "");
+    if (ownerId && ownerId !== req.auth!.userId && !req.auth!.isAdmin) {
+      return res.status(403).json({ status: false, error: "This transaction belongs to another user." });
+    }
+
     if (data.data?.status === "success") {
       if (data.data?.metadata?.type === "card_link") {
-        await saveVerifiedPaystackCard(data.data).catch((e) => console.warn("Card link verify warn:", e));
+        await saveVerifiedPaystackCard(data.data, req.auth!.userId).catch((e) => console.warn("Card link verify warn:", e));
       }
 
       try {
         const db = await getDb();
         const customerEmail = data.data.customer?.email;
         const metadata = data.data.metadata || {};
+        const notifyUserId = String(ownerId || req.auth!.userId);
 
         const notifId = `notif_${Date.now()}`;
         const newNotif = {
           id: notifId,
-          userId: metadata.customerId || metadata.userId || "u_1",
+          userId: notifyUserId,
           type: "system" as const,
           title: "Payment Confirmed 🎉",
           message: `Your payment of ${data.data.currency} ${(data.data.amount / 100).toFixed(2)} for "${metadata.itemName || "Marketplace Item"}" was successful! Ref: ${reference}`,
@@ -779,11 +827,11 @@ paymentsRouter.get("/verify/:reference", async (req: Request, res: Response) => 
  */
 paymentsRouter.post("/webhook", async (req: Request, res: Response) => {
   try {
-    if (!PAYSTACK_SECRET) {
+    if (!paystackSecret()) {
       return res.sendStatus(503);
     }
     const hash = crypto
-      .createHmac("sha512", PAYSTACK_SECRET)
+      .createHmac("sha512", paystackSecret())
       .update(JSON.stringify(req.body))
       .digest("hex");
 

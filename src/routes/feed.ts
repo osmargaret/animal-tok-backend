@@ -156,12 +156,10 @@ export function createFeedRouter(io: Server) {
             new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Cloudinary timeout")), 20000))
           ]);
           videoUrl = up.secure_url;
-          if (!imageUrl) imageUrl = up.secure_url;
         } catch (err) {
           console.warn("Cloudinary video base64 upload failed, saving to local disk:", err);
           const localPath = saveBase64Locally(videoUrl);
           videoUrl = `${hostUrl}${localPath}`;
-          if (!imageUrl) imageUrl = videoUrl;
         }
       }
 
@@ -238,14 +236,34 @@ export function createFeedRouter(io: Server) {
       }
 
       const postId = `post_${Date.now()}`;
+      const cleanVideoUrl = typeof videoUrl === "string" ? videoUrl.trim() : "";
+      const rawImageUrl = typeof imageUrl === "string" ? imageUrl.trim() : "";
+      const isVideoExt = (u: string) => /\.(mp4|mov|webm|m4v|avi|3gp)(\?.*)?$/i.test(u) || /\/video\/upload\//i.test(u);
+      const deriveCloudinaryPoster = (u: string): string => {
+        if (!u || !/\/video\/upload\//i.test(u)) return "";
+        if (/\/video\/upload\/[^/]*f_(jpg|jpeg|png|webp)/i.test(u)) return u;
+        return u
+          .replace("/video/upload/", "/video/upload/so_0,f_jpg,q_auto/")
+          .replace(/\.(mp4|mov|webm|m4v|avi|3gp)(\?.*)?$/i, ".jpg$2");
+      };
+      const resolvedImageUrl = (() => {
+        if (rawImageUrl && !isVideoExt(rawImageUrl)) return rawImageUrl;
+        if (cleanVideoUrl) {
+          const derived = deriveCloudinaryPoster(cleanVideoUrl);
+          if (derived) return derived;
+          return "";
+        }
+        return (animal.photos && animal.photos[0]) || "https://images.unsplash.com/photo-1587300003388-59208cc962cb?w=400&h=700&fit=crop";
+      })();
+
       const newPost: Post = {
         id: postId,
         animalId: animal.id,
         animalName: animalName || animal.name,
         animalAvatar: animalAvatar || animal.avatar,
         animalUsername: animalUsername || animal.username,
-        videoUrl: videoUrl || "",
-        imageUrl: imageUrl || (animal.photos && animal.photos[0]) || "https://images.unsplash.com/photo-1587300003388-59208cc962cb?w=400&h=700&fit=crop",
+        videoUrl: cleanVideoUrl,
+        imageUrl: resolvedImageUrl,
         caption: caption || "Check out my new video! 🐾",
         likesCount: 0,
         commentsCount: 0,

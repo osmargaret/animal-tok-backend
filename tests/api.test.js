@@ -381,6 +381,7 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
     const { createFeedRouter } = require(path.join(backendRoot, "dist/routes/feed.js"));
     const { eventsRouter } = require(path.join(backendRoot, "dist/routes/events.js"));
     const { adminRouter } = require(path.join(backendRoot, "dist/routes/admin.js"));
+    const { createAnimalsRouter } = require(path.join(backendRoot, "dist/routes/animals.js"));
 
     const app = express();
     app.set("trust proxy", 1);
@@ -396,6 +397,7 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
     app.use("/api/feed", createFeedRouter(io));
     app.use("/api/events", eventsRouter);
     app.use("/api/admin", adminRouter);
+    app.use("/api/follow", createAnimalsRouter(io));
 
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     base = `http://127.0.0.1:${server.address().port}/api`;
@@ -423,6 +425,7 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
       ["PUT", `${base}/auth/me`],
       ["GET", `${base}/payments/cards`],
       ["POST", `${base}/payments/initialize`],
+      ["GET", `${base}/payments/verify/some-ref`],
       ["GET", `${base}/ads/mine`],
       ["POST", `${base}/ads/promote`],
       ["GET", `${base}/messages/threads`],
@@ -457,6 +460,58 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
       body: JSON.stringify({ email: "alex@example.com", amount: 5000, currency: "NGN" }),
     });
     assert.equal(rPay503.status, 503);
+
+    const db = await dbMod.getDb();
+    db.follows["u_1_a_1"] = true;
+    const spoofedFollow = await (await fetch(`${base}/follow/check?animalId=a_1&userId=u_1`, {
+      headers: { Authorization: `Bearer ${u2Token}` },
+    })).json();
+    assert.equal(spoofedFollow.isFollowing, false);
+    const ownFollow = await (await fetch(`${base}/follow/check?animalId=a_1&userId=u_2`, {
+      headers: { Authorization: `Bearer ${userToken}` },
+    })).json();
+    assert.equal(ownFollow.isFollowing, true);
+
+    process.env.PAYSTACK_SECRET = "sk_test_unit_only";
+    const paystackCalls = [];
+    const originalFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).includes("api.paystack.co")) {
+        paystackCalls.push(JSON.parse(opts.body));
+        return {
+          ok: true,
+          json: async () => ({
+            status: true,
+            data: { authorization_url: "https://paystack.test/pay", reference: "ref_test_1" },
+          }),
+        };
+      }
+      return originalFetch(url, opts);
+    };
+    try {
+      const priced = await fetch(`${base}/payments/initialize`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${u2Token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "taylor@example.com",
+          amount: 1,
+          currency: "USD",
+          productId: "prod_1",
+          quantity: 2,
+          metadata: { type: "token_topup", customerId: "u_1", tokens: 99999 },
+        }),
+      });
+      assert.equal(priced.status, 200);
+      assert.equal(paystackCalls.length, 1);
+      assert.equal(paystackCalls[0].amount, 1100000);
+      assert.equal(paystackCalls[0].currency, "NGN");
+      assert.equal(paystackCalls[0].metadata.type, "product_checkout");
+      assert.equal(paystackCalls[0].metadata.customerId, "u_2");
+      assert.equal(paystackCalls[0].metadata.tokens, undefined);
+    } finally {
+      global.fetch = originalFetch;
+      delete process.env.PAYSTACK_SECRET;
+    }
 
     const rPriv = await fetch(`${base}/messages/thread_private_u1`, {
       headers: { Authorization: `Bearer ${u2Token}` },

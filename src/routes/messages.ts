@@ -229,7 +229,33 @@ export function createMessagesRouter(io: Server) {
         }
       }
 
-      const finalRecipientId = resolvedRecipientId || undefined;
+      if (!resolvedRecipientId || resolvedRecipientId === senderId) {
+        const existingMsgs = db.messages[threadId] || [];
+        const peerMsg = [...existingMsgs].reverse().find(
+          (m) =>
+            (m.senderId && m.senderId !== senderId) ||
+            (m.recipientId && m.recipientId !== senderId)
+        );
+        if (peerMsg) {
+          resolvedRecipientId =
+            peerMsg.senderId && peerMsg.senderId !== senderId
+              ? peerMsg.senderId
+              : peerMsg.recipientId || "";
+        }
+        if ((!resolvedRecipientId || resolvedRecipientId === senderId) && db.threadMeta?.[threadId]?.recipientId) {
+          const metaRecipient = db.threadMeta[threadId].recipientId;
+          if (metaRecipient && metaRecipient !== senderId) {
+            resolvedRecipientId = metaRecipient;
+          }
+        }
+      }
+
+      if (resolvedRecipientId && db.animals?.[resolvedRecipientId]?.handlerId) {
+        resolvedRecipientId = db.animals[resolvedRecipientId].handlerId;
+      }
+
+      const finalRecipientId =
+        resolvedRecipientId && resolvedRecipientId !== senderId ? resolvedRecipientId : undefined;
       const user = db.users[senderId] || { id: senderId, name: senderName || "User", avatar: senderAvatar || "👤" };
 
       const finalSenderId = user.id || senderId;
