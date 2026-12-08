@@ -57,13 +57,18 @@ marketplaceRouter.post("/products", requireAuth, async (req: Request, res: Respo
       }
     }
 
+    const numericPrice = Number(price);
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      return res.status(400).json({ error: "A price greater than 0 is required." });
+    }
+
     const user = db.users[authUserId];
 
     const productId = `prod_${Date.now()}`;
     const newProduct: Product = {
       id: productId,
       title: title || "New Pet Item",
-      price: Number(price) || 19.99,
+      price: numericPrice,
       currency: currency === "₦" || currency === "NGN" ? "₦" : "$",
       category: category || "General",
       image: image || "https://images.unsplash.com/photo-1545249390-6bdfa286032f?w=500&auto=format&fit=crop&q=80",
@@ -132,6 +137,11 @@ marketplaceRouter.post("/services", requireAuth, async (req: Request, res: Respo
       }
     }
 
+    const servicePrice = String(price || "").trim();
+    if (!servicePrice || servicePrice === "$" || servicePrice === "₦") {
+      return res.status(400).json({ error: "A price is required." });
+    }
+
     let resolvedProviderId = authUserId;
     if (providerId && (providerId === authUserId || db.animals?.[providerId]?.handlerId === authUserId)) {
       resolvedProviderId = providerId;
@@ -141,7 +151,7 @@ marketplaceRouter.post("/services", requireAuth, async (req: Request, res: Respo
     const newService: Service = {
       id: serviceId,
       title: title || "Pet Service",
-      price: price ? String(price) : "$30",
+      price: servicePrice,
       category: category || "Care",
       image: image || "https://images.unsplash.com/photo-1548767797-d8c844163c4c?w=500&auto=format&fit=crop&q=80",
       rating: 5.0,
