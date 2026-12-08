@@ -183,7 +183,7 @@ export async function sendRegistrationOtpEmail(toEmail: string, name: string, ot
   try {
     const resend = getResendClient();
     if (!resend) {
-      console.log(`[REGISTRATION OTP LOG] To: ${toEmail} | Name: ${name} | Code: ${otpCode}`);
+      console.warn(`[REGISTRATION OTP] Email was not sent to ${toEmail} because Resend is not configured.`);
       return false;
     }
 
@@ -269,7 +269,7 @@ export async function sendOtpEmail(toEmail: string, otpCode: string): Promise<bo
   try {
     const resend = getResendClient();
     if (!resend) {
-      console.log(`[OTP FALLBACK LOG] To: ${toEmail} | Verification Code: ${otpCode}`);
+      console.warn(`[PASSWORD RESET] Email was not sent to ${toEmail} because Resend is not configured.`);
       return false;
     }
 

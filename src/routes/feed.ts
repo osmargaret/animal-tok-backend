@@ -15,6 +15,7 @@ import { Server } from "socket.io";
 import { Post, PostComment } from "../types";
 import { uploadUrlOrBase64ToCloudinary } from "../lib/cloudinary";
 import { requireAuth } from "../middleware/auth";
+import { query } from "../db/postgres";
 
 const uploadsDir = path.join(__dirname, "../../uploads");
 
@@ -43,6 +44,42 @@ function saveBase64Locally(data: string): string {
 
 export function createFeedRouter(io: Server) {
   const router = Router();
+
+  router.post("/report", requireAuth, async (req: Request, res: Response) => {
+    try {
+      const targetType = String(req.body?.targetType || "").trim();
+      const targetId = String(req.body?.targetId || "").trim();
+      const reason = String(req.body?.reason || "").trim();
+      const targetTitle = String(req.body?.targetTitle || "").trim().slice(0, 160);
+      const allowed = ["post", "comment", "user", "profile", "product"];
+      if (!allowed.includes(targetType) || !targetId || reason.length < 2) {
+        return res.status(400).json({ error: "A target and a reason are required." });
+      }
+
+      const db = await getDb();
+      const reporter = db.users?.[req.auth!.userId];
+      const report = {
+        id: `rpt_${Date.now()}`,
+        targetType: targetType as "post" | "comment" | "user" | "profile" | "product",
+        targetId,
+        targetTitle: targetTitle || targetId,
+        reason: reason.slice(0, 500),
+        reporterName: reporter?.username || reporter?.name || req.auth!.userId,
+        status: "pending" as const,
+        createdAt: new Date().toISOString(),
+      };
+      if (!db.reports) db.reports = {};
+      db.reports[report.id] = report;
+      await query(
+        `INSERT INTO reports (id, target_type, target_id, target_title, reason, reporter_name, status, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [report.id, report.targetType, report.targetId, report.targetTitle, report.reason, report.reporterName, report.status, report.createdAt]
+      );
+      res.status(201).json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Could not save this report." });
+    }
+  });
 
   // Get Video Feed with pagination support
   router.get("/", async (req: Request, res: Response) => {

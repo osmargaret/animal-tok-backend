@@ -814,7 +814,7 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
       await new Promise((resolve) => payServer.listen(0, "127.0.0.1", resolve));
       const payPort = payServer.address().port;
 
-      const topUpInit = await (await origFetch(`http://127.0.0.1:${payPort}/payments/tokens/initialize`, {
+      const topUpRes = await origFetch(`http://127.0.0.1:${payPort}/payments/tokens/initialize`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${userToken}`,
@@ -822,10 +822,11 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
           "cf-ipcountry": "NG",
         },
         body: JSON.stringify({ tokens: 200, email: "alex@example.com" }),
-      })).json();
-      assert.equal(topUpInit.currency, "NGN");
-      assert.equal(topUpInit.amount, 5000);
-      assert.equal(initPayload.amount, 500000);
+      });
+      const topUpInit = await topUpRes.json();
+      assert.equal(topUpRes.status, 403);
+      assert.match(String(topUpInit.error || ""), /not sold in the app/);
+      assert.equal(initPayload, null);
 
       // Verify twice: second call must not double-credit tokens
       const v1 = await (await origFetch(`http://127.0.0.1:${payPort}/payments/tokens/verify/tok_ref_abc`, {

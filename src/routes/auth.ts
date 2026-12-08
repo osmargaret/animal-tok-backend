@@ -10,10 +10,6 @@ export const authRouter = Router();
 
 const SALT_ROUNDS = 12;
 
-function allowSandboxOtpFallback(): boolean {
-  return !process.env.EMAIL_FROM || process.env.ALLOW_OTP_FALLBACK === "true";
-}
-
 interface PendingRegistration {
   name: string;
   username: string;
@@ -105,13 +101,17 @@ authRouter.post("/register", async (req: Request, res: Response): Promise<any> =
 
     // Dispatch 6-digit verification code email via Resend
     const sent = await sendRegistrationOtpEmail(cleanEmail, name.trim(), otp);
+    if (!sent) {
+      return res.status(503).json({
+        error: "We could not email your verification code. Check the address and try again in a few minutes.",
+      });
+    }
 
     res.status(200).json({
       success: true,
       requiresOtp: true,
       email: cleanEmail,
       message: `A 6-digit verification code has been sent to ${cleanEmail}. Please enter it to complete registration.`,
-      otp: !sent && allowSandboxOtpFallback() ? otp : undefined,
     });
   } catch (err: any) {
     console.error("Registration error:", err);
@@ -277,11 +277,15 @@ authRouter.post("/resend-registration-otp", async (req: Request, res: Response):
     ).catch(() => {});
 
     const sent = await sendRegistrationOtpEmail(cleanEmail, pending.name, newOtp);
+    if (!sent) {
+      return res.status(503).json({
+        error: "We could not email a new verification code. Try again in a few minutes.",
+      });
+    }
 
     res.json({
       success: true,
       message: `A new verification code has been sent to ${cleanEmail}.`,
-      otp: !sent && allowSandboxOtpFallback() ? newOtp : undefined,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to resend verification code." });
@@ -392,6 +396,50 @@ authRouter.put("/me", requireAuth, async (req: Request, res: Response): Promise<
   }
 });
 
+// Permanently delete the signed-in account and the pets and posts they own.
+authRouter.delete("/me", requireAuth, async (req: Request, res: Response): Promise<any> => {
+  try {
+    const userId = req.auth!.userId;
+    const db = await getDb();
+    const user = db.users?.[userId];
+    if (!user) return res.status(404).json({ error: "Account not found." });
+
+    const animalIds = Object.keys(db.animals || {}).filter((id) => db.animals[id]?.handlerId === userId);
+    if (animalIds.length > 0) {
+      await query("DELETE FROM posts WHERE animal_id = ANY($1::text[])", [animalIds]);
+    }
+    await query("DELETE FROM animals WHERE handler_id = $1", [userId]);
+    await query("DELETE FROM follows WHERE user_id = $1", [userId]);
+    await query("DELETE FROM likes WHERE user_id = $1", [userId]);
+    await query("DELETE FROM notifications WHERE user_id = $1", [userId]);
+    await query("DELETE FROM payment_cards WHERE user_id = $1", [userId]);
+    if (user.email) {
+      const email = user.email.toLowerCase();
+      await query("DELETE FROM password_resets WHERE LOWER(email) = $1", [email]);
+      await query("DELETE FROM registration_verifications WHERE LOWER(email) = $1", [email]);
+    }
+    await query("DELETE FROM users WHERE id = $1", [userId]);
+
+    const postIds = Object.keys(db.posts || {}).filter(
+      (id) => animalIds.includes(String(db.posts[id]?.animalId)) || db.posts[id]?.animalId === userId
+    );
+    for (const postId of postIds) delete db.posts[postId];
+    for (const animalId of animalIds) delete db.animals[animalId];
+    if (db.notifications) delete db.notifications[userId];
+    for (const key of Object.keys(db.follows || {})) {
+      if (key.startsWith(`${userId}_`)) delete db.follows[key];
+    }
+    for (const key of Object.keys(db.likes || {})) {
+      if (key.startsWith(`${userId}_`)) delete db.likes[key];
+    }
+    delete db.users[userId];
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Could not delete this account." });
+  }
+});
+
 // Request Password Reset OTP
 authRouter.post("/forgot-password", async (req: Request, res: Response): Promise<any> => {
   try {
@@ -425,14 +473,16 @@ authRouter.post("/forgot-password", async (req: Request, res: Response): Promise
 
     // Send email via Resend
     const sent = await sendOtpEmail(cleanEmail, otp);
+    if (!sent) {
+      return res.status(503).json({
+        error: "We could not email your reset code. Try again in a few minutes.",
+      });
+    }
 
     return res.json({
       success: true,
-      sent,
-      otp: !sent && allowSandboxOtpFallback() ? otp : undefined,
-      message: sent
-        ? `A 6-digit verification code has been sent to ${cleanEmail}.`
-        : `A 6-digit verification code has been created for ${cleanEmail}.`
+      sent: true,
+      message: `A 6-digit verification code has been sent to ${cleanEmail}.`,
     });
   } catch (err: any) {
     console.error("Forgot password error:", err);

@@ -158,7 +158,7 @@ export interface MessageItem {
 
 export interface ReportItem {
   id: string;
-  targetType: 'post' | 'comment' | 'user' | 'product';
+  targetType: 'post' | 'comment' | 'user' | 'profile' | 'product';
   targetId: string;
   targetTitle: string;
   reason: string;
