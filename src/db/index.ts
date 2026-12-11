@@ -7,7 +7,6 @@
  */
 import { query } from "./postgres";
 import { DatabaseSchema } from "../types";
-import { initialDbData } from "./initialData";
 import { runMigrations } from "./migrate";
 
 let readyPromise: Promise<void> | null = null;
@@ -27,46 +26,7 @@ export async function ensureReady() {
 }
 
 async function seedIfEmpty() {
-  const { rows } = await query("SELECT COUNT(*) as count FROM users");
-  if (Number(rows[0].count) === 0) {
-    console.log("🌱 Seeding Neon database with initial data...");
-    await seedAll(initialDbData);
-    console.log("✅ Seed complete.");
-    return;
-  }
-
-  // Seed sample Ads if ads table is empty
-  const adsCountRes = await query("SELECT COUNT(*) as count FROM ads");
-  if (Number(adsCountRes.rows[0].count) === 0 && initialDbData.ads) {
-    console.log("📢 Seeding initial ads into Neon database...");
-    for (const a of Object.values(initialDbData.ads)) {
-      await query(`
-        INSERT INTO ads (id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
-          caption, category, sponsor_badge, cta_text, cta_url, status, target_type, target_id,
-          impressions, clicks, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-        ON CONFLICT (id) DO NOTHING
-      `, [a.id, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
-          a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.status,
-          a.targetType, a.targetId || null, a.impressions || 0, a.clicks || 0, a.createdAt]);
-    }
-  }
-
-  // Seed sample Sounds if sounds table is empty
-  const soundsCountRes = await query("SELECT COUNT(*) as count FROM sounds");
-  if (Number(soundsCountRes.rows[0].count) === 0 && initialDbData.sounds) {
-    console.log("🎵 Seeding initial sounds into Neon database...");
-    for (const s of Object.values(initialDbData.sounds)) {
-      await query(`
-        INSERT INTO sounds (id, title, artist, duration, category, is_promoted, sponsor_badge,
-          cover_url, preview_url, usage_count, external_url, status, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-        ON CONFLICT (id) DO NOTHING
-      `, [s.id, s.title, s.artist, s.duration, s.category, s.isPromoted,
-          s.sponsorBadge, s.coverUrl, s.previewUrl, s.usageCount,
-          s.externalUrl || null, s.status, s.createdAt]);
-    }
-  }
+  // Intentionally no demo/mock seeding. All dashboard data comes from live database records.
 }
 
 // ─── READ ─────────────────────────────────────────────────────────────────
@@ -347,7 +307,24 @@ export async function getDb(): Promise<DatabaseSchema> {
     if (process.env.NODE_ENV === "production" && process.env.DATABASE_URL) {
       throw err;
     }
-    inMemoryDb = JSON.parse(JSON.stringify(initialDbData));
+    inMemoryDb = {
+      users: {},
+      animals: {},
+      follows: {},
+      posts: {},
+      likes: {},
+      comments: {},
+      products: {},
+      services: {},
+      events: {},
+      notifications: {},
+      messages: {},
+      threadMeta: {},
+      reports: {},
+      auditLogs: [],
+      ads: {},
+      sounds: {},
+    };
     return inMemoryDb!;
   }
 }
@@ -867,122 +844,3 @@ async function persistDb(data: DatabaseSchema): Promise<void> {
   }
 }
 
-// ─── SEED ─────────────────────────────────────────────────────────────────
-
-async function seedAll(data: DatabaseSchema) {
-  // Insert in dependency order: users → animals → posts → products → services → events → …
-  for (const u of Object.values(data.users)) {
-    await query(`
-      INSERT INTO users (id, name, username, email, avatar, bio, role, status, subscription_plan, animals, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-      ON CONFLICT (id) DO NOTHING
-    `, [u.id, u.name, u.username, u.email, u.avatar, u.bio, u.role, u.status,
-        u.subscriptionPlan, u.animals, u.createdAt]);
-  }
-
-  for (const a of Object.values(data.animals)) {
-    await query(`
-      INSERT INTO animals (id, name, username, avatar, cover_image, breed, age, location, bio,
-        handler_id, handler_name, followers_count, following_count, photos, is_verified, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-      ON CONFLICT (id) DO NOTHING
-    `, [a.id, a.name, a.username, a.avatar, a.coverImage, a.breed, a.age, a.location,
-        a.bio, a.handlerId, a.handlerName, a.followersCount, a.followingCount,
-        a.photos, a.isVerified, a.createdAt]);
-  }
-
-  for (const p of Object.values(data.posts)) {
-    await query(`
-      INSERT INTO posts (id, animal_id, animal_name, animal_avatar, animal_username,
-        video_url, image_url, caption, likes_count, comments_count, shares_count, tags, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-      ON CONFLICT (id) DO NOTHING
-    `, [p.id, p.animalId, p.animalName, p.animalAvatar, p.animalUsername,
-        p.videoUrl, p.imageUrl, p.caption, p.likesCount, p.commentsCount, p.sharesCount,
-        p.tags, p.createdAt]);
-  }
-
-  for (const p of Object.values(data.products)) {
-    await query(`
-      INSERT INTO products (id, title, price, currency, category, image, rating, reviews_count,
-        description, seller_id, seller_name, seller_avatar, in_stock, approval_status, tags)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-      ON CONFLICT (id) DO NOTHING
-    `, [p.id, p.title, p.price, p.currency, p.category, p.image, p.rating, p.reviewsCount,
-        p.description, p.sellerId, p.sellerName, p.sellerAvatar, p.inStock,
-        p.approvalStatus || 'approved', p.tags]);
-  }
-
-  for (const s of Object.values(data.services)) {
-    await query(`
-      INSERT INTO services (id, title, provider_name, provider_avatar, category, rating,
-        reviews_count, price, image, description, location, contact_email, approval_status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-      ON CONFLICT (id) DO NOTHING
-    `, [s.id, s.title, s.providerName, s.providerAvatar, s.category, s.rating,
-        s.reviewsCount, s.price, s.image, s.description, s.location,
-        s.contactEmail, s.approvalStatus || 'approved']);
-  }
-
-  for (const e of Object.values(data.events)) {
-    await query(`
-      INSERT INTO events (id, title, date, time, location, image, attendees_count, category, description, organizer_name)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-      ON CONFLICT (id) DO NOTHING
-    `, [e.id, e.title, e.date, e.time, e.location, e.image,
-        e.attendeesCount, e.category, e.description, e.organizerName]);
-  }
-
-  for (const notifs of Object.values(data.notifications || {})) {
-    for (const n of notifs) {
-      await query(`
-        INSERT INTO notifications (id, user_id, type, title, message, timestamp, is_read)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING
-      `, [n.id, n.userId, n.type, n.title, n.message, n.timestamp, n.read]);
-    }
-  }
-
-  for (const msgs of Object.values(data.messages || {})) {
-    for (const m of msgs) {
-      await query(`
-        INSERT INTO messages (id, thread_id, sender_id, sender_name, sender_avatar, text, timestamp)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING
-      `, [m.id, m.threadId, m.senderId, m.senderName, m.senderAvatar, m.text, m.timestamp]);
-    }
-  }
-
-  for (const r of Object.values(data.reports || {})) {
-    await query(`
-      INSERT INTO reports (id, target_type, target_id, target_title, reason, reporter_name, status, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING
-    `, [r.id, r.targetType, r.targetId, r.targetTitle, r.reason, r.reporterName, r.status, r.createdAt]);
-  }
-
-  for (const l of (data.auditLogs || [])) {
-    await query(`
-      INSERT INTO audit_logs (id, admin_name, action, details, timestamp)
-      VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING
-    `, [l.id, l.adminName, l.action, l.details, l.timestamp]);
-  }
-
-  for (const a of Object.values(data.ads || {})) {
-    await query(`
-      INSERT INTO ads (id, title, advertiser_name, advertiser_avatar, ad_type, media_url,
-        caption, category, sponsor_badge, cta_text, cta_url, status, target_type, target_id,
-        impressions, clicks, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT (id) DO NOTHING
-    `, [a.id, a.title, a.advertiserName, a.advertiserAvatar, a.adType, a.mediaUrl,
-        a.caption, a.category, a.sponsorBadge, a.ctaText, a.ctaUrl, a.status,
-        a.targetType, a.targetId || null, a.impressions || 0, a.clicks || 0, a.createdAt]);
-  }
-
-  for (const s of Object.values(data.sounds || {})) {
-    await query(`
-      INSERT INTO sounds (id, title, artist, duration, category, is_promoted, sponsor_badge,
-        cover_url, preview_url, usage_count, external_url, status, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (id) DO NOTHING
-    `, [s.id, s.title, s.artist, s.duration, s.category, s.isPromoted,
-        s.sponsorBadge, s.coverUrl, s.previewUrl, s.usageCount,
-        s.externalUrl || null, s.status, s.createdAt]);
-  }
-}

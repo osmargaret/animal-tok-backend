@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { getDb, setFollowInDb, upsertAnimalInDb, upsertNotificationInDb, upsertUserInDb } from "../db";
 import { Server } from "socket.io";
 import { optionalAuth, requireAuth } from "../middleware/auth";
+import { sendExpoPushNotification } from "../lib/pushNotifications";
 
 export function createAnimalsRouter(io: Server) {
   const router = Router();
@@ -194,6 +195,13 @@ export function createAnimalsRouter(io: Server) {
         await setFollowInDb(userId, targetId, isFollowing, nextCount);
         if (followNotif) {
           await upsertNotificationInDb(followNotif);
+          io.to(`user_${targetId}`).emit("new_notification", followNotif);
+          const pushToken = db.users[targetId]?.pushToken;
+          if (pushToken) {
+            await sendExpoPushNotification(pushToken, followNotif.title, followNotif.message, {
+              type: "follow",
+            });
+          }
         }
 
         io.to(`profile_${targetId}`).emit("followers_updated", { animalId: targetId, followerCount: nextCount });
@@ -236,6 +244,13 @@ export function createAnimalsRouter(io: Server) {
       await setFollowInDb(userId, targetId, isFollowing, animal.followersCount);
       if (followNotif) {
         await upsertNotificationInDb(followNotif);
+        io.to(`user_${animal.handlerId}`).emit("new_notification", followNotif);
+        const pushToken = db.users[animal.handlerId]?.pushToken;
+        if (pushToken) {
+          await sendExpoPushNotification(pushToken, followNotif.title, followNotif.message, {
+            type: "follow",
+          });
+        }
       }
 
       // Realtime Broadcast across entire app and room

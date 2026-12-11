@@ -8,6 +8,7 @@ import {
 import { Server } from "socket.io";
 import { NotificationItem } from "../types";
 import { requireAuth } from "../middleware/auth";
+import { sendExpoPushNotification } from "../lib/pushNotifications";
 
 export function createNotificationsRouter(io: Server) {
   const router = Router();
@@ -82,6 +83,15 @@ export function createNotificationsRouter(io: Server) {
 
       // Real-time broadcast to the user's personal socket room
       io.to(`user_${targetUserId}`).emit("new_notification", newNotification);
+      const targetUser = db.users[targetUserId];
+      if (targetUser?.pushToken) {
+        await sendExpoPushNotification(
+          targetUser.pushToken,
+          newNotification.title,
+          newNotification.message,
+          { threadId: threadId || undefined, notificationId: newNotification.id }
+        );
+      }
 
       res.status(201).json(newNotification);
     } catch (err) {

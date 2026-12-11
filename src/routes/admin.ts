@@ -132,12 +132,6 @@ async function addAuditLog(adminName: string, action: string, details: string) {
   await upsertAuditLogInDb(log);
 }
 
-// In-memory / DB state for team members & admin settings
-const initialTeamMembers = [
-  { id: "team_1", name: "System Admin", email: "admin@animaltok.com", role: "Super Admin", status: "active", invitedAt: "2024-01-01" },
-  { id: "team_2", name: "Sarah Moderator", email: "moderator@animaltok.com", role: "Moderator", status: "active", invitedAt: "2024-03-15" }
-];
-
 // Admin Dashboard stats
 adminRouter.get("/dashboard", async (req: Request, res: Response) => {
   try {
@@ -162,7 +156,7 @@ adminRouter.get("/dashboard", async (req: Request, res: Response) => {
             status: m.status,
             invitedAt: m.invited_at,
           }))
-        : initialTeamMembers;
+        : [];
 
     const totalFollows = Object.keys(db.follows).length;
     const totalLikes = Object.keys(db.likes).length;
@@ -1021,3 +1015,9 @@ adminRouter.delete("/sounds/:id", async (req: Request, res: Response) => {
 
   return adminRouter;
 }
+
+// Backward-compatible export for test/integration consumers.
+export const adminRouter = createAdminRouter({
+  emit: () => false,
+  to: () => ({ emit: () => false }),
+} as unknown as Server);
