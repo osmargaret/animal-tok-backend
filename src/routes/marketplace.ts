@@ -11,7 +11,9 @@ marketplaceRouter.get("/products", async (req: Request, res: Response) => {
   try {
     const { sellerId } = req.query;
     const db = await getDb();
-    let list = Object.values(db.products);
+    let list = Object.values(db.products).filter(
+      (item) => item.approvalStatus !== "pending" && item.approvalStatus !== "rejected"
+    );
     if (sellerId) {
       list = list.filter((p) => p.sellerId === sellerId);
     }
@@ -97,7 +99,9 @@ marketplaceRouter.get("/services", async (req: Request, res: Response) => {
   try {
     const { providerId } = req.query;
     const db = await getDb();
-    let list = Object.values(db.services);
+    let list = Object.values(db.services).filter(
+      (item) => item.approvalStatus !== "pending" && item.approvalStatus !== "rejected"
+    );
     if (providerId) {
       list = list.filter((s) => s.providerId === providerId);
     }

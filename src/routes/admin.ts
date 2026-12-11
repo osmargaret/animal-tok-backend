@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import bcrypt from "bcryptjs";
+import { Server } from "socket.io";
 import {
   deleteRowFromDb,
   ensureReady,
@@ -20,7 +21,8 @@ import { AuditLog } from "../types";
 import { requireAdmin, signAdminToken } from "../middleware/auth";
 import { DEFAULT_AD_PRICING, getAdPricingConfig, saveAdPricingConfig } from "../lib/adPricing";
 
-export const adminRouter = Router();
+export function createAdminRouter(io: Server) {
+  const adminRouter = Router();
 
 async function ensureEnvSeededAdmin() {
   await ensureReady();
@@ -291,6 +293,7 @@ adminRouter.post("/animals/:id/verify", async (req: Request, res: Response) => {
 
     animal.isVerified = !animal.isVerified;
     await upsertAnimalInDb(animal);
+    io.emit("animal_updated", animal);
 
     await addAuditLog("System Admin", animal.isVerified ? "Verified Pet Profile" : "Revoked Verification", `Profile @${animal.username}`);
 
@@ -311,6 +314,7 @@ adminRouter.delete("/posts/:id", async (req: Request, res: Response) => {
     delete db.posts[id];
     delete db.comments[id];
     await deleteRowFromDb("posts", id);
+    io.emit("post_deleted", { postId: id });
 
     await addAuditLog("System Admin", "Deleted Post", `Removed post ${id} by ${post.animalUsername}`);
 
@@ -335,6 +339,7 @@ adminRouter.post("/posts/:id/suspend", async (req: Request, res: Response) => {
     post.suspendedAt = newSuspendedState ? new Date().toISOString() : undefined;
 
     await upsertPostInDb(post);
+    io.emit(post.isSuspended ? "post_suspended" : "post_restored", { postId: id, post });
 
     await addAuditLog(
       "System Admin",
@@ -421,6 +426,7 @@ adminRouter.post("/marketplace/:type/:id/approval", async (req: Request, res: Re
       if (!prod) return res.status(404).json({ error: "Product not found" });
       prod.approvalStatus = status;
       await upsertProductInDb(prod);
+      io.emit("marketplace_updated", { type: "product", id, item: prod });
       await addAuditLog("System Admin", `Product ${status.toUpperCase()}`, `${prod.title}`);
       return res.json({ success: true, item: prod });
     } else if (type === "service") {
@@ -428,6 +434,7 @@ adminRouter.post("/marketplace/:type/:id/approval", async (req: Request, res: Re
       if (!serv) return res.status(404).json({ error: "Service not found" });
       serv.approvalStatus = status;
       await upsertServiceInDb(serv);
+      io.emit("marketplace_updated", { type: "service", id, item: serv });
       await addAuditLog("System Admin", `Service ${status.toUpperCase()}`, `${serv.title}`);
       return res.json({ success: true, item: serv });
     }
@@ -448,6 +455,7 @@ adminRouter.delete("/products/:id", async (req: Request, res: Response) => {
     const title = db.products[id].title;
     delete db.products[id];
     await deleteRowFromDb("products", id);
+    io.emit("marketplace_deleted", { type: "product", id });
 
     await addAuditLog("System Admin", "Deleted Marketplace Product", `Removed "${title}"`);
     res.json({ success: true, message: "Product deleted" });
@@ -502,6 +510,7 @@ adminRouter.delete("/services/:id", async (req: Request, res: Response) => {
     const title = db.services[id].title;
     delete db.services[id];
     await deleteRowFromDb("services", id);
+    io.emit("marketplace_deleted", { type: "service", id });
 
     await addAuditLog("System Admin", "Deleted Pet Care Service", `Removed "${title}"`);
     res.json({ success: true, message: "Service deleted" });
@@ -713,6 +722,7 @@ adminRouter.post("/ads", async (req: Request, res: Response) => {
 
     db.ads[newAd.id] = newAd;
     await upsertAdInDb(newAd);
+    io.emit("ad_updated", { adId: newAd.id, ad: newAd });
 
     await addAuditLog(req.auth?.email || "System Admin", `Created ${newAd.adType.toUpperCase()} Ad Campaign`, `"${newAd.title}" for ${newAd.advertiserName}`);
 
@@ -831,6 +841,7 @@ adminRouter.post("/ads/promote", async (req: Request, res: Response) => {
 
     db.ads[newAd.id] = newAd;
     await upsertAdInDb(newAd);
+    io.emit("ad_updated", { adId: newAd.id, ad: newAd });
 
     await addAuditLog(req.auth?.email || "System Admin", `Promoted ${targetType.toUpperCase()}`, `Boosted "${title}" to app placements`);
 
@@ -910,6 +921,7 @@ adminRouter.put("/ads/:id", async (req: Request, res: Response) => {
     }
 
     await upsertAdInDb(ad);
+    io.emit("ad_updated", { adId: id, ad });
     await addAuditLog(req.auth?.email || "System Admin", `Updated Ad`, `Modified ad "${ad.title}"`);
     res.json({ success: true, ad });
   } catch (err) {
@@ -927,6 +939,7 @@ adminRouter.delete("/ads/:id", async (req: Request, res: Response) => {
     const title = db.ads[id].title;
     delete db.ads[id];
     await deleteRowFromDb("ads", id);
+    io.emit("ad_deleted", { adId: id });
 
     await addAuditLog("System Admin", `Deleted Ad Campaign`, `Removed "${title}"`);
     res.json({ success: true, message: "Ad deleted" });
@@ -977,6 +990,7 @@ adminRouter.post("/sounds", async (req: Request, res: Response) => {
 
     db.sounds[newSound.id] = newSound as any;
     await upsertSoundInDb(newSound as any);
+    io.emit("sound_updated", { soundId: newSound.id, sound: newSound });
 
     await addAuditLog("System Admin", `Added Promoted Song`, `"${newSound.title}" by ${newSound.artist}`);
 
@@ -996,6 +1010,7 @@ adminRouter.delete("/sounds/:id", async (req: Request, res: Response) => {
     const track = db.sounds[id].title;
     delete db.sounds[id];
     await deleteRowFromDb("sounds", id);
+    io.emit("sound_deleted", { soundId: id });
 
     await addAuditLog("System Admin", `Removed Sound`, `Deleted track "${track}"`);
     res.json({ success: true, message: "Sound removed" });
@@ -1003,3 +1018,6 @@ adminRouter.delete("/sounds/:id", async (req: Request, res: Response) => {
     res.status(500).json({ error: "Failed to delete sound" });
   }
 });
+
+  return adminRouter;
+}
