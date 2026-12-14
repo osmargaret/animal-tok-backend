@@ -872,5 +872,74 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
     assert.equal(launchJson.ad.tokensSpent, 115);
     assert.equal(launchJson.tokenBalance, 85);
   });
+
+  it("derives JPG thumbnails for video posts, resolves peer on reply messages, and toggles follow on user profiles", async () => {
+    const vidPostRes = await fetch(`${base}/feed`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        animalId: "a_1",
+        caption: "Cloudinary video frame thumb",
+        videoUrl: "https://res.cloudinary.com/demo/video/upload/v123/dog_clip.mp4",
+      }),
+    });
+    assert.equal(vidPostRes.status, 201);
+    const vidPost = await vidPostRes.json();
+    assert.equal(
+      vidPost.imageUrl,
+      "https://res.cloudinary.com/demo/video/upload/so_0,f_jpg,q_auto/v123/dog_clip.jpg"
+    );
+
+    const rawVidPostRes = await fetch(`${base}/feed`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        animalId: "a_1",
+        caption: "Non-cloudinary local video",
+        videoUrl: "https://cdn.example.com/uploads/raw_pet.mp4",
+      }),
+    });
+    assert.equal(rawVidPostRes.status, 201);
+    const rawVidPost = await rawVidPostRes.json();
+    assert.equal(rawVidPost.imageUrl, "");
+
+    const msg1Res = await fetch(`${base}/messages/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        threadId: "dm_u_1_u_2",
+        recipientId: "u_2",
+        text: "Hey Taylor!",
+      }),
+    });
+    assert.equal(msg1Res.status, 201);
+
+    const replyWithoutRecipientRes = await fetch(`${base}/messages/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${u2Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        threadId: "dm_u_1_u_2",
+        text: "Got your message in real time!",
+      }),
+    });
+    assert.equal(replyWithoutRecipientRes.status, 201);
+    const replyJson = await replyWithoutRecipientRes.json();
+    assert.equal(replyJson.recipientId, "u_1");
+
+    const userProfileRes = await fetch(`${base}/follow/u_2`);
+    assert.equal(userProfileRes.status, 200);
+    const userProfile = await userProfileRes.json();
+    assert.equal(userProfile.id, "u_2");
+
+    const toggleFollowRes = await fetch(`${base}/follow/follow`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ animalId: "u_2" }),
+    });
+    assert.equal(toggleFollowRes.status, 200);
+    const toggleJson = await toggleFollowRes.json();
+    assert.equal(toggleJson.isFollowing, true);
+    assert.equal(toggleJson.followerCount, 1);
+  });
 });
 
