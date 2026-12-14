@@ -1135,6 +1135,87 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
       delete process.env.EMAIL_FROM;
       delete process.env.RESEND_API_KEY;
     }
+
+    // 4. GMAIL_WEBHOOK_URL (HTTPS bridge) runs before blocked SMTP and sends via JSON POST
+    let webhookBody = null;
+    const webhookServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        webhookBody = JSON.parse(body || "{}");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((resolve) => webhookServer.listen(0, "127.0.0.1", resolve));
+    const webhookPort = webhookServer.address().port;
+
+    process.env.GMAIL_WEBHOOK_URL = `http://127.0.0.1:${webhookPort}/exec`;
+    process.env.GMAIL_WEBHOOK_SECRET = "webhook_sec_123";
+    process.env.GMAIL_USER = "owner@gmail.com";
+    process.env.GMAIL_APP_PASSWORD = "xxxx xxxx xxxx xxxx";
+    nodemailer.createTransport = () => ({
+      sendMail: async () => {
+        throw new Error("Should not call blocked SMTP when webhook is configured");
+      },
+    });
+    try {
+      const hookRes = await fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Webhook User",
+          username: "webhookuser",
+          email: "webhook_user@example.com",
+          password: "Password1",
+        }),
+      });
+      assert.equal(hookRes.status, 200);
+      assert.equal(webhookBody.secret, "webhook_sec_123");
+      assert.equal(webhookBody.to, "webhook_user@example.com");
+      assert.equal(webhookBody.senderName, "Animandler");
+      assert.match(webhookBody.subject, /Animandler Email Verification Code: \d{6}/);
+    } finally {
+      nodemailer.createTransport = origCreateTransport;
+      delete process.env.GMAIL_WEBHOOK_URL;
+      delete process.env.GMAIL_WEBHOOK_SECRET;
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
+      await new Promise((resolve) => webhookServer.close(resolve));
+    }
+
+    // 5. BREVO_API_KEY sends over HTTPS port 443 REST API
+    const origFetch = global.fetch;
+    let brevoReq = null;
+    global.fetch = async (url, opts) => {
+      if (String(url) === "https://api.brevo.com/v3/smtp/email") {
+        brevoReq = { url: String(url), headers: opts?.headers, body: JSON.parse(String(opts?.body || "{}")) };
+        return { ok: true, status: 201, text: async () => '{"messageId":"brevo_1"}' };
+      }
+      return origFetch(url, opts);
+    };
+    process.env.BREVO_API_KEY = "xkeysib-test-123";
+    process.env.GMAIL_USER = "owner@gmail.com";
+    try {
+      const brevoRes = await origFetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Brevo User",
+          username: "brevouser",
+          email: "brevo_user@example.com",
+          password: "Password1",
+        }),
+      });
+      assert.equal(brevoRes.status, 200);
+      assert.equal(brevoReq.headers["api-key"], "xkeysib-test-123");
+      assert.equal(brevoReq.body.sender.email, "owner@gmail.com");
+      assert.equal(brevoReq.body.to[0].email, "brevo_user@example.com");
+    } finally {
+      global.fetch = origFetch;
+      delete process.env.BREVO_API_KEY;
+      delete process.env.GMAIL_USER;
+    }
   });
 });
 

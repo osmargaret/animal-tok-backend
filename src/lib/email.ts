@@ -51,13 +51,22 @@ function getSmtpConfig() {
 }
 
 export function getEmailTransportSummary(): string {
+  if ((process.env.GMAIL_WEBHOOK_URL || "").trim()) {
+    return "Gmail Webhook (HTTPS port 443)";
+  }
+  if ((process.env.BREVO_API_KEY || "").trim()) {
+    return "Brevo API (HTTPS port 443)";
+  }
+  const resendCustomFrom = hasVerifiedCustomFrom();
+  if (getResendClient() && resendCustomFrom) {
+    return `Resend (${resendCustomFrom})`;
+  }
   const smtp = getSmtpConfig();
   if (smtp) {
     return `SMTP (${smtp.host}:${smtp.port}, secure=${smtp.secure}, user=${smtp.user})`;
   }
   if (getResendClient()) {
-    const customFrom = hasVerifiedCustomFrom();
-    return customFrom ? `Resend (${customFrom})` : "Resend (sandbox onboarding@resend.dev only)";
+    return "Resend (sandbox onboarding@resend.dev only)";
   }
   return "None configured";
 }
@@ -76,6 +85,155 @@ function classifySmtpFailure(detail: string): EmailDeliveryResult["reason"] {
   return "provider_error";
 }
 
+function extractEmailAddress(value: string): string {
+  const match = value.match(/<([^>]+)>/);
+  return (match ? match[1] : value).trim();
+}
+
+async function sendViaGmailWebhook(params: {
+  webhookUrl: string;
+  toEmail: string;
+  subject: string;
+  html: string;
+  contextLabel: string;
+  timeoutMs: number;
+}): Promise<EmailDeliveryResult> {
+  const { webhookUrl, toEmail, subject, html, contextLabel, timeoutMs } = params;
+  const secret = (process.env.GMAIL_WEBHOOK_SECRET || "").trim();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 10000));
+  try {
+    const response = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...(secret ? { secret } : {}),
+        to: toEmail,
+        subject,
+        html,
+        senderName: "Animandler",
+      }),
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    const rawText = await response.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = null;
+    }
+    if (response.ok && (parsed?.ok === true || parsed?.sent === true)) {
+      return { sent: true };
+    }
+    const detail = parsed?.error
+      ? String(parsed.error)
+      : /<html/i.test(rawText)
+        ? "Apps Script returned HTML instead of JSON. Ensure deployment access is set to Anyone."
+        : `HTTP ${response.status}: ${rawText.slice(0, 200)}`;
+    console.warn(`[${contextLabel}] Gmail Webhook delivery failed:`, detail);
+    return { sent: false, reason: "provider_error", detail };
+  } catch (err: any) {
+    const detail = err?.name === "AbortError" ? "Gmail Webhook timeout" : err?.message || String(err);
+    console.warn(`[${contextLabel}] Gmail Webhook exception:`, detail);
+    return { sent: false, reason: "provider_error", detail };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendViaBrevo(params: {
+  apiKey: string;
+  toEmail: string;
+  subject: string;
+  html: string;
+  contextLabel: string;
+  timeoutMs: number;
+}): Promise<EmailDeliveryResult> {
+  const { apiKey, toEmail, subject, html, contextLabel, timeoutMs } = params;
+  const senderRaw =
+    process.env.BREVO_SENDER_EMAIL?.trim() ||
+    hasVerifiedCustomFrom() ||
+    process.env.GMAIL_USER?.trim() ||
+    process.env.SMTP_USER?.trim() ||
+    "";
+  const senderEmail = extractEmailAddress(senderRaw);
+  if (!senderEmail) {
+    return { sent: false, reason: "not_configured", detail: "Missing BREVO_SENDER_EMAIL or GMAIL_USER" };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 8000));
+  try {
+    const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": apiKey,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        sender: { name: "Animandler", email: senderEmail },
+        to: [{ email: toEmail }],
+        subject,
+        htmlContent: html,
+      }),
+      signal: controller.signal,
+    });
+    if (response.ok) {
+      return { sent: true };
+    }
+    const detail = `HTTP ${response.status}: ${(await response.text()).slice(0, 200)}`;
+    console.warn(`[${contextLabel}] Brevo API delivery failed:`, detail);
+    return { sent: false, reason: "provider_error", detail };
+  } catch (err: any) {
+    const detail = err?.name === "AbortError" ? "Brevo API timeout" : err?.message || String(err);
+    console.warn(`[${contextLabel}] Brevo API exception:`, detail);
+    return { sent: false, reason: "provider_error", detail };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendViaResend(params: {
+  resend: Resend;
+  fromAddress: string;
+  toEmail: string;
+  subject: string;
+  html: string;
+  contextLabel: string;
+  timeoutMs: number;
+}): Promise<EmailDeliveryResult> {
+  const { resend, fromAddress, toEmail, subject, html, contextLabel, timeoutMs } = params;
+  try {
+    const sendPromise = resend.emails.send({
+      from: fromAddress,
+      to: [toEmail],
+      subject,
+      html,
+    });
+    const timeoutPromise = new Promise<{ data: null; error: any }>((resolve) =>
+      setTimeout(() => resolve({ data: null, error: { message: "Resend timeout" } }), timeoutMs)
+    );
+    const { error } = await Promise.race([sendPromise, timeoutPromise]);
+    if (error) {
+      const msg = String(error?.message || error);
+      console.warn(`[${contextLabel}] Resend notice:`, msg);
+      const isDomainIssue =
+        /verify a domain/i.test(msg) || /only send testing emails to your own email/i.test(msg);
+      return {
+        sent: false,
+        reason: isDomainIssue ? "domain_unverified" : "provider_error",
+        detail: msg,
+      };
+    }
+    return { sent: true };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    console.warn(`[${contextLabel}] exception:`, msg);
+    return { sent: false, reason: "provider_error", detail: msg };
+  }
+}
+
 async function sendTransactionalEmail(params: {
   toEmail: string;
   subject: string;
@@ -85,7 +243,55 @@ async function sendTransactionalEmail(params: {
 }): Promise<EmailDeliveryResult> {
   const { toEmail, subject, html, contextLabel, timeoutMs = 5000 } = params;
 
-  // Prefer SMTP if configured (e.g., Gmail App Password or Zoho/Brevo/SendGrid SMTP)
+  // 1. HTTPS Gmail Apps Script / webhook bridge (port 443; bypasses Render Free SMTP blocks)
+  const gmailWebhookUrl = (process.env.GMAIL_WEBHOOK_URL || "").trim();
+  if (gmailWebhookUrl) {
+    const webhookResult = await sendViaGmailWebhook({
+      webhookUrl: gmailWebhookUrl,
+      toEmail,
+      subject,
+      html,
+      contextLabel,
+      timeoutMs,
+    });
+    if (webhookResult.sent) return webhookResult;
+    const hasHttpsFallback =
+      Boolean((process.env.BREVO_API_KEY || "").trim()) ||
+      Boolean(getResendClient() && hasVerifiedCustomFrom());
+    if (!hasHttpsFallback) return webhookResult;
+  }
+
+  // 2. HTTPS Brevo transactional API (port 443)
+  const brevoKey = (process.env.BREVO_API_KEY || "").trim();
+  if (brevoKey) {
+    const brevoResult = await sendViaBrevo({
+      apiKey: brevoKey,
+      toEmail,
+      subject,
+      html,
+      contextLabel,
+      timeoutMs,
+    });
+    if (brevoResult.sent) return brevoResult;
+    if (!(getResendClient() && hasVerifiedCustomFrom())) return brevoResult;
+  }
+
+  // 3. Verified custom-domain Resend (HTTPS port 443)
+  const resend = getResendClient();
+  const verifiedCustomFrom = hasVerifiedCustomFrom();
+  if (resend && verifiedCustomFrom) {
+    return sendViaResend({
+      resend,
+      fromAddress: verifiedCustomFrom,
+      toEmail,
+      subject,
+      html,
+      contextLabel,
+      timeoutMs,
+    });
+  }
+
+  // 4. Direct SMTP (works locally and on paid Render instances where ports 465/587 are open)
   const smtp = getSmtpConfig();
   if (smtp) {
     try {
@@ -115,49 +321,25 @@ async function sendTransactionalEmail(params: {
       } else {
         console.warn(`[${contextLabel}] SMTP delivery failed (${reason}):`, detail);
       }
-      // Only fall back to Resend if a real verified domain sender is configured;
-      // never mask SMTP errors behind Resend's sandbox onboarding@resend.dev limit.
-      if (!getResendClient() || !hasVerifiedCustomFrom()) {
-        return { sent: false, reason, detail };
-      }
+      return { sent: false, reason, detail };
     }
   }
 
-  const resend = getResendClient();
+  // 5. Sandbox Resend fallback when nothing else is configured
   if (!resend) {
-    console.warn(`[${contextLabel}] Email was not sent to ${toEmail} because neither SMTP nor RESEND_API_KEY is configured.`);
+    console.warn(`[${contextLabel}] Email was not sent to ${toEmail} because no mail transport is configured.`);
     return { sent: false, reason: "not_configured" };
   }
 
-  const fromAddress = (process.env.EMAIL_FROM || "Animandler <onboarding@resend.dev>").trim();
-  try {
-    const sendPromise = resend.emails.send({
-      from: fromAddress,
-      to: [toEmail],
-      subject,
-      html,
-    });
-    const timeoutPromise = new Promise<{ data: null; error: any }>((resolve) =>
-      setTimeout(() => resolve({ data: null, error: { message: "Resend timeout" } }), timeoutMs)
-    );
-    const { error } = await Promise.race([sendPromise, timeoutPromise]);
-    if (error) {
-      const msg = String(error?.message || error);
-      console.warn(`[${contextLabel}] Resend notice:`, msg);
-      const isDomainIssue =
-        /verify a domain/i.test(msg) || /only send testing emails to your own email/i.test(msg);
-      return {
-        sent: false,
-        reason: isDomainIssue ? "domain_unverified" : "provider_error",
-        detail: msg,
-      };
-    }
-    return { sent: true };
-  } catch (err: any) {
-    const msg = err?.message || String(err);
-    console.warn(`[${contextLabel}] exception:`, msg);
-    return { sent: false, reason: "provider_error", detail: msg };
-  }
+  return sendViaResend({
+    resend,
+    fromAddress: "Animandler <onboarding@resend.dev>",
+    toEmail,
+    subject,
+    html,
+    contextLabel,
+    timeoutMs,
+  });
 }
 
 export interface WelcomeEmailParams {
