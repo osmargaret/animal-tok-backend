@@ -255,6 +255,21 @@ function handleSql(text, params = []) {
     });
     return { rows: [], rowCount: 1 };
   }
+  if (clean.startsWith("SELECT id FROM users WHERE LOWER(TRIM(email))")) {
+    const em = String(params[0] || "").trim().toLowerCase();
+    const matches = mockTables.users.filter((u) => String(u.email || "").trim().toLowerCase() === em);
+    return { rows: matches.map((u) => ({ id: u.id })), rowCount: matches.length };
+  }
+  if (clean.startsWith("SELECT * FROM users WHERE LOWER(TRIM(email))")) {
+    const em = String(params[0] || "").trim().toLowerCase();
+    const un = String(params[1] || "").trim().toLowerCase();
+    const matches = mockTables.users.filter(
+      (u) =>
+        String(u.email || "").trim().toLowerCase() === em ||
+        String(u.username || "").trim().toLowerCase().replace(/^@/, "") === un
+    );
+    return { rows: matches, rowCount: matches.length };
+  }
   if (clean.startsWith("SELECT * FROM ")) {
     const m = clean.match(/^SELECT \* FROM (\w+)/i);
     const tbl = m ? m[1] : "";
@@ -940,6 +955,102 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
     const toggleJson = await toggleFollowRes.json();
     assert.equal(toggleJson.isFollowing, true);
     assert.equal(toggleJson.followerCount, 1);
+  });
+
+  it("handles email config 503 cleanly, deduplicates usernames via SMTP signup, and resolves logins directly from DB", async () => {
+    // 1. Without SMTP or Resend config, /auth/register returns clear 503 and never exposes OTP
+    const noEmailRes = await fetch(`${base}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Alex Clone",
+        username: "alex",
+        email: "new_signup@example.com",
+        password: "Password1",
+      }),
+    });
+    assert.equal(noEmailRes.status, 503);
+    const noEmailJson = await noEmailRes.json();
+    assert.equal(noEmailJson.otp, undefined);
+    assert.equal(noEmailJson.code, "not_configured");
+
+    // 2. With SMTP configured, duplicate @alex username auto-deduplicates and OTP verifies -> login resolves even if cache misses row
+    const nodemailer = require(path.join(backendRoot, "node_modules/nodemailer"));
+    const origCreateTransport = nodemailer.createTransport;
+    let sentMail = null;
+    nodemailer.createTransport = () => ({
+      sendMail: async (msg) => {
+        sentMail = msg;
+        return { messageId: "mock_smtp_1" };
+      },
+    });
+    process.env.SMTP_HOST = "smtp.test.local";
+    process.env.SMTP_USER = "noreply@test.local";
+    process.env.SMTP_PASS = "mock-pass";
+
+    try {
+      const regRes = await fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Alex Clone",
+          username: "alex",
+          email: "smtp_user@example.com",
+          password: "Password1",
+        }),
+      });
+      assert.equal(regRes.status, 200);
+      assert.ok(sentMail && sentMail.to === "smtp_user@example.com");
+      const codeMatch = String(sentMail.subject || "").match(/(\d{6})/);
+      assert.ok(codeMatch);
+
+      const verifyRes = await fetch(`${base}/auth/verify-registration`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "smtp_user@example.com", otp: codeMatch[1] }),
+      });
+      assert.equal(verifyRes.status, 201);
+      const verifyJson = await verifyRes.json();
+      assert.notEqual(verifyJson.user.username, "@alex");
+      assert.match(verifyJson.user.username, /^@alex_\d+$/);
+      assert.ok(verifyJson.token);
+
+      // Push row into mockTables.users and delete from inMemoryDb to simulate stale/cross-instance cache
+      const bcrypt = require(path.join(backendRoot, "node_modules/bcryptjs"));
+      const freshHash = await bcrypt.hash("Password1", 4);
+      mockTables.users.push({
+        id: "u_sql_only",
+        name: "SQL Only",
+        username: "@sqlonly",
+        email: "sqlonly@example.com",
+        password_hash: freshHash,
+        avatar: "🐾",
+        bio: "",
+        role: "user",
+        status: "active",
+        subscription_plan: "free",
+        animals: [],
+        push_token: null,
+        account_type: "handler",
+        token_balance: 0,
+        created_at: new Date().toISOString(),
+      });
+
+      const loginSqlRes = await fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "sqlonly@example.com", password: "Password1" }),
+      });
+      assert.equal(loginSqlRes.status, 200);
+      const loginSqlJson = await loginSqlRes.json();
+      assert.equal(loginSqlJson.user.id, "u_sql_only");
+      assert.ok(loginSqlJson.token);
+    } finally {
+      nodemailer.createTransport = origCreateTransport;
+      delete process.env.SMTP_HOST;
+      delete process.env.SMTP_USER;
+      delete process.env.SMTP_PASS;
+    }
   });
 });
 

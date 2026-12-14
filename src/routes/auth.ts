@@ -2,13 +2,29 @@ import { Router, Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import { getDb, upsertAnimalInDb, upsertUserInDb } from "../db";
 import { query } from "../db/postgres";
-import { sendOtpEmail, sendWelcomeEmail, sendRegistrationOtpEmail } from "../lib/email";
+import {
+  EmailDeliveryResult,
+  sendOtpEmailDetailed,
+  sendRegistrationOtpEmailDetailed,
+  sendWelcomeEmail,
+} from "../lib/email";
 import { User, AnimalProfile } from "../types";
 import { optionalAuth, requireAuth, signUserToken } from "../middleware/auth";
 
 export const authRouter = Router();
 
 const SALT_ROUNDS = 12;
+
+function emailUnavailableError(result: EmailDeliveryResult, kind: "verification" | "reset"): string {
+  if (result.reason === "domain_unverified" || result.reason === "not_configured") {
+    return kind === "reset"
+      ? "Password reset email service is not configured yet. Configure a verified EMAIL_FROM domain or SMTP credentials on the server."
+      : "Email verification service is not configured for external recipients yet. Verify a sender domain in Resend (EMAIL_FROM) or add SMTP credentials on the server.";
+  }
+  return kind === "reset"
+    ? "We could not email your reset code. Try again in a few minutes."
+    : "We could not email your verification code. Try again in a few minutes.";
+}
 
 interface PendingRegistration {
   name: string;
@@ -47,19 +63,44 @@ authRouter.post("/register", async (req: Request, res: Response): Promise<any> =
       return res.status(400).json({ error: "Password must be at least 6 characters long and contain both letters and numbers." });
     }
 
-    const cleanUsername = username.trim().toLowerCase().replace(/^@/, "");
+    const baseCleanUsername =
+      username.trim().toLowerCase().replace(/^@/, "").replace(/[^a-z0-9._-]/g, "") ||
+      `user${Math.floor(1000 + Math.random() * 9000)}`;
     const cleanEmail = email.trim().toLowerCase();
     const resolvedAccountType: 'handler' | 'vet' | 'business' =
       accountType === 'vet' ? 'vet' : accountType === 'business' ? 'business' : 'handler';
 
     const db = await getDb();
 
-    // Check if user already exists
-    const existing = Object.values(db.users).find(
-      (u) => u.email?.toLowerCase() === cleanEmail || u.username?.toLowerCase().replace(/^@/, "") === cleanUsername
+    // Reject duplicate email (checking live Postgres too in case the 60s cache is stale)
+    let emailExists = Object.values(db.users).some(
+      (u) => (u.email || "").trim().toLowerCase() === cleanEmail
     );
-    if (existing) {
-      return res.status(400).json({ error: "An account with this email or username already exists. Please log in." });
+    if (!emailExists) {
+      try {
+        const existingRow = await query(
+          "SELECT id FROM users WHERE LOWER(TRIM(email)) = $1 LIMIT 1",
+          [cleanEmail]
+        );
+        if (existingRow.rows && existingRow.rows.length > 0) emailExists = true;
+      } catch {}
+    }
+    if (emailExists) {
+      return res.status(400).json({ error: "An account with this email already exists. Please log in." });
+    }
+
+    // Automatically deduplicate auto-generated usernames instead of rejecting new emails
+    let cleanUsername = baseCleanUsername;
+    const isUsernameTaken = (candidate: string) =>
+      Object.values(db.users).some(
+        (u) => (u.username || "").trim().toLowerCase().replace(/^@/, "") === candidate
+      );
+    if (isUsernameTaken(cleanUsername)) {
+      let attempt = `${baseCleanUsername}_${Math.floor(100 + Math.random() * 900)}`;
+      while (isUsernameTaken(attempt)) {
+        attempt = `${baseCleanUsername}_${Math.floor(1000 + Math.random() * 9000)}`;
+      }
+      cleanUsername = attempt;
     }
 
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
@@ -99,11 +140,12 @@ authRouter.post("/register", async (req: Request, res: Response): Promise<any> =
       console.warn("Could not write to registration_verifications DB table:", dbErr);
     }
 
-    // Dispatch 6-digit verification code email via Resend
-    const sent = await sendRegistrationOtpEmail(cleanEmail, name.trim(), otp);
-    if (!sent) {
+    // Dispatch 6-digit verification code email via SMTP or Resend
+    const delivery = await sendRegistrationOtpEmailDetailed(cleanEmail, name.trim(), otp);
+    if (!delivery.sent) {
       return res.status(503).json({
-        error: "We could not email your verification code. Check the address and try again in a few minutes.",
+        error: emailUnavailableError(delivery, "verification"),
+        code: delivery.reason || "email_delivery_failed",
       });
     }
 
@@ -276,10 +318,11 @@ authRouter.post("/resend-registration-otp", async (req: Request, res: Response):
       [newOtp, new Date(expiresAt).toISOString(), cleanEmail]
     ).catch(() => {});
 
-    const sent = await sendRegistrationOtpEmail(cleanEmail, pending.name, newOtp);
-    if (!sent) {
+    const delivery = await sendRegistrationOtpEmailDetailed(cleanEmail, pending.name, newOtp);
+    if (!delivery.sent) {
       return res.status(503).json({
-        error: "We could not email a new verification code. Try again in a few minutes.",
+        error: emailUnavailableError(delivery, "verification"),
+        code: delivery.reason || "email_delivery_failed",
       });
     }
 
@@ -308,11 +351,52 @@ authRouter.post("/login", async (req: Request, res: Response): Promise<any> => {
     const cleanInput = loginIdentifier.replace(/^@/, "");
     const db = await getDb();
 
-    const user = Object.values(db.users).find((u) => {
-      const uName = (u.username || "").toLowerCase().replace(/^@/, "");
-      const uEmail = (u.email || "").toLowerCase();
+    let user = Object.values(db.users).find((u) => {
+      const uName = (u.username || "").trim().toLowerCase().replace(/^@/, "");
+      const uEmail = (u.email || "").trim().toLowerCase();
       return uName === cleanInput || uEmail === loginIdentifier;
     });
+
+    const refreshUserFromPostgres = async () => {
+      try {
+        const resRow = await query(
+          "SELECT * FROM users WHERE LOWER(TRIM(email)) = $1 OR LOWER(REPLACE(TRIM(username), '@', '')) = $2 LIMIT 1",
+          [loginIdentifier, cleanInput]
+        );
+        const r = resRow.rows?.[0];
+        if (!r) return undefined;
+        const freshUser = {
+          id: r.id,
+          name: r.name,
+          username: r.username,
+          email: r.email,
+          passwordHash: r.password_hash || undefined,
+          avatar: r.avatar,
+          bio: r.bio,
+          role: r.role,
+          status: r.status,
+          subscriptionPlan: r.subscription_plan,
+          accountType:
+            r.account_type ||
+            (r.role === "vet" ? "vet" : r.role === "business" ? "business" : "handler"),
+          businessName: r.business_name || undefined,
+          clinicName: r.clinic_name || undefined,
+          specialization: r.specialization || undefined,
+          animals: r.animals || [],
+          pushToken: r.push_token,
+          tokenBalance: Number(r.token_balance || 0),
+          createdAt: r.created_at,
+        } as User & { passwordHash?: string };
+        db.users[freshUser.id] = freshUser;
+        return freshUser;
+      } catch {
+        return undefined;
+      }
+    };
+
+    if (!user) {
+      user = await refreshUserFromPostgres();
+    }
 
     if (!user) {
       return res.status(401).json({ error: "Invalid credentials." });
@@ -322,13 +406,28 @@ authRouter.post("/login", async (req: Request, res: Response): Promise<any> => {
       return res.status(403).json({ error: `Your account is currently ${user.status}. Please contact support.` });
     }
 
-    const userWithHash = user as any;
+    let userWithHash = user as any;
+    let valid = userWithHash.passwordHash
+      ? await bcrypt.compare(password, userWithHash.passwordHash)
+      : false;
+
+    // Re-check Neon Postgres once on hash miss/absence in case cache held a pre-reset row
+    if (!valid) {
+      const fresh = await refreshUserFromPostgres();
+      if (fresh) {
+        user = fresh;
+        userWithHash = fresh as any;
+        valid = userWithHash.passwordHash
+          ? await bcrypt.compare(password, userWithHash.passwordHash)
+          : false;
+      }
+    }
+
     if (!userWithHash.passwordHash) {
       return res.status(401).json({
         error: "Password setup required for this account. Please tap Forgot Password to set a password.",
       });
     }
-    const valid = await bcrypt.compare(password, userWithHash.passwordHash);
     if (!valid) {
       return res.status(401).json({ error: "Invalid credentials." });
     }
@@ -471,11 +570,12 @@ authRouter.post("/forgot-password", async (req: Request, res: Response): Promise
       [id, cleanEmail, otp, expiresAt.toISOString()]
     );
 
-    // Send email via Resend
-    const sent = await sendOtpEmail(cleanEmail, otp);
-    if (!sent) {
+    // Send email via SMTP or Resend
+    const delivery = await sendOtpEmailDetailed(cleanEmail, otp);
+    if (!delivery.sent) {
       return res.status(503).json({
-        error: "We could not email your reset code. Try again in a few minutes.",
+        error: emailUnavailableError(delivery, "reset"),
+        code: delivery.reason || "email_delivery_failed",
       });
     }
 
@@ -551,11 +651,11 @@ authRouter.post("/reset-password", async (req: Request, res: Response): Promise<
     const newHash = await bcrypt.hash(newPassword, SALT_ROUNDS);
 
     // Update in Neon Postgres
-    await query("UPDATE users SET password_hash = $1 WHERE LOWER(email) = $2", [newHash, cleanEmail]);
+    await query("UPDATE users SET password_hash = $1 WHERE LOWER(TRIM(email)) = $2", [newHash, cleanEmail]);
 
     // Update in-memory DB cache (Postgres row was already updated above)
     const db = await getDb();
-    const user = Object.values(db.users).find((u) => (u.email || "").toLowerCase() === cleanEmail);
+    const user = Object.values(db.users).find((u) => (u.email || "").trim().toLowerCase() === cleanEmail);
     if (user) {
       (user as any).passwordHash = newHash;
     }

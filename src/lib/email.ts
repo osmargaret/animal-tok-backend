@@ -1,9 +1,15 @@
 import { Resend } from "resend";
+import nodemailer from "nodemailer";
+
+export interface EmailDeliveryResult {
+  sent: boolean;
+  reason?: "not_configured" | "domain_unverified" | "provider_error";
+  detail?: string;
+}
 
 function getResendClient(): Resend | null {
   const key = process.env.RESEND_API_KEY?.trim() || "";
   if (!key) {
-    console.warn("⚠️ RESEND_API_KEY is not set in environment variables. Please add RESEND_API_KEY to Render dashboard.");
     return null;
   }
   try {
@@ -11,6 +17,92 @@ function getResendClient(): Resend | null {
   } catch (err) {
     console.error("Failed to initialize Resend client:", err);
     return null;
+  }
+}
+
+function getSmtpConfig() {
+  const user = (process.env.SMTP_USER || process.env.GMAIL_USER || "").trim();
+  const pass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || "").trim();
+  if (!user || !pass) return null;
+  const host = (process.env.SMTP_HOST || (process.env.GMAIL_USER || user.endsWith("@gmail.com") ? "smtp.gmail.com" : "")).trim();
+  if (!host) return null;
+  const port = Number(process.env.SMTP_PORT || (host === "smtp.gmail.com" ? 465 : 587));
+  const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === "true" : port === 465;
+  const from = (process.env.EMAIL_FROM || process.env.SMTP_FROM || `Animandler <${user}>`).trim();
+  return { host, port, secure, user, pass, from };
+}
+
+async function sendTransactionalEmail(params: {
+  toEmail: string;
+  subject: string;
+  html: string;
+  contextLabel: string;
+  timeoutMs?: number;
+}): Promise<EmailDeliveryResult> {
+  const { toEmail, subject, html, contextLabel, timeoutMs = 5000 } = params;
+
+  // Prefer SMTP if configured (e.g., Gmail App Password or Zoho/Brevo/SendGrid SMTP)
+  const smtp = getSmtpConfig();
+  if (smtp) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtp.host,
+        port: smtp.port,
+        secure: smtp.secure,
+        auth: { user: smtp.user, pass: smtp.pass },
+        connectionTimeout: timeoutMs,
+        greetingTimeout: timeoutMs,
+      });
+      await transporter.sendMail({
+        from: smtp.from,
+        to: toEmail,
+        subject,
+        html,
+      });
+      return { sent: true };
+    } catch (err: any) {
+      const detail = err?.message || String(err);
+      console.warn(`[${contextLabel}] SMTP delivery failed:`, detail);
+      if (!getResendClient()) {
+        return { sent: false, reason: "provider_error", detail };
+      }
+    }
+  }
+
+  const resend = getResendClient();
+  if (!resend) {
+    console.warn(`[${contextLabel}] Email was not sent to ${toEmail} because neither SMTP nor RESEND_API_KEY is configured.`);
+    return { sent: false, reason: "not_configured" };
+  }
+
+  const fromAddress = (process.env.EMAIL_FROM || "Animandler <onboarding@resend.dev>").trim();
+  try {
+    const sendPromise = resend.emails.send({
+      from: fromAddress,
+      to: [toEmail],
+      subject,
+      html,
+    });
+    const timeoutPromise = new Promise<{ data: null; error: any }>((resolve) =>
+      setTimeout(() => resolve({ data: null, error: { message: "Resend timeout" } }), timeoutMs)
+    );
+    const { error } = await Promise.race([sendPromise, timeoutPromise]);
+    if (error) {
+      const msg = String(error?.message || error);
+      console.warn(`[${contextLabel}] Resend notice:`, msg);
+      const isDomainIssue =
+        /verify a domain/i.test(msg) || /only send testing emails to your own email/i.test(msg);
+      return {
+        sent: false,
+        reason: isDomainIssue ? "domain_unverified" : "provider_error",
+        detail: msg,
+      };
+    }
+    return { sent: true };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    console.warn(`[${contextLabel}] exception:`, msg);
+    return { sent: false, reason: "provider_error", detail: msg };
   }
 }
 
@@ -24,26 +116,14 @@ export interface WelcomeEmailParams {
 
 export async function sendWelcomeEmail(params: WelcomeEmailParams): Promise<boolean> {
   const { toEmail, name, username, accountType, petName } = params;
-  try {
-    const resend = getResendClient();
-    if (!resend) {
-      console.log(`[WELCOME EMAIL FALLBACK LOG] To: ${toEmail} | Name: ${name} | Username: ${username}`);
-      return false;
-    }
+  const roleLabel = accountType === 'vet' 
+    ? 'Verified Veterinarian' 
+    : accountType === 'business' 
+      ? 'Pet Business & Care Partner' 
+      : 'Pet Handler & Parent';
+  const petMention = petName ? ` & ${petName}` : '';
 
-    const fromAddress = process.env.EMAIL_FROM || "Animandler <onboarding@resend.dev>";
-    const roleLabel = accountType === 'vet' 
-      ? 'Verified Veterinarian' 
-      : accountType === 'business' 
-        ? 'Pet Business & Care Partner' 
-        : 'Pet Handler & Parent';
-    const petMention = petName ? ` & ${petName}` : '';
-
-    const sendPromise = resend.emails.send({
-      from: fromAddress,
-      to: [toEmail],
-      subject: `Welcome to Animandler, ${name}! 🐾 Your Pet Community Awaits`,
-      html: `
+  const html = `
         <!DOCTYPE html>
         <html>
         <head>
@@ -159,40 +239,24 @@ export async function sendWelcomeEmail(params: WelcomeEmailParams): Promise<bool
           </table>
         </body>
         </html>
-      `,
-    });
+      `;
 
-    const timeoutPromise = new Promise<{ data: null; error: any }>((resolve) =>
-      setTimeout(() => resolve({ data: null, error: { message: "Resend timeout" } }), 6000)
-    );
-
-    const { error } = await Promise.race([sendPromise, timeoutPromise]);
-
-    if (error) {
-      console.warn("Resend sendWelcomeEmail notice:", error?.message || error);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.warn("sendWelcomeEmail exception:", err);
-    return false;
-  }
+  const res = await sendTransactionalEmail({
+    toEmail,
+    subject: `Welcome to Animandler, ${name}! 🐾 Your Pet Community Awaits`,
+    html,
+    contextLabel: "WELCOME EMAIL",
+    timeoutMs: 6000,
+  });
+  return res.sent;
 }
 
-export async function sendRegistrationOtpEmail(toEmail: string, name: string, otpCode: string): Promise<boolean> {
-  try {
-    const resend = getResendClient();
-    if (!resend) {
-      console.warn(`[REGISTRATION OTP] Email was not sent to ${toEmail} because Resend is not configured.`);
-      return false;
-    }
-
-    const fromAddress = process.env.EMAIL_FROM || "Animandler <onboarding@resend.dev>";
-    const sendPromise = resend.emails.send({
-      from: fromAddress,
-      to: [toEmail],
-      subject: `Animandler Email Verification Code: ${otpCode} 🐾`,
-      html: `
+export async function sendRegistrationOtpEmailDetailed(
+  toEmail: string,
+  name: string,
+  otpCode: string
+): Promise<EmailDeliveryResult> {
+  const html = `
         <!DOCTYPE html>
         <html>
         <head>
@@ -246,39 +310,24 @@ export async function sendRegistrationOtpEmail(toEmail: string, name: string, ot
           </table>
         </body>
         </html>
-      `,
-    });
+      `;
 
-    const timeoutPromise = new Promise<{ data: null; error: any }>((resolve) =>
-      setTimeout(() => resolve({ data: null, error: { message: "Resend timeout" } }), 5000)
-    );
-
-    const { error } = await Promise.race([sendPromise, timeoutPromise]);
-    if (error) {
-      console.warn("Resend sendRegistrationOtpEmail notice:", error?.message || error);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.warn("sendRegistrationOtpEmail exception:", err);
-    return false;
-  }
+  return sendTransactionalEmail({
+    toEmail,
+    subject: `Animandler Email Verification Code: ${otpCode} 🐾`,
+    html,
+    contextLabel: "REGISTRATION OTP",
+    timeoutMs: 5000,
+  });
 }
 
-export async function sendOtpEmail(toEmail: string, otpCode: string): Promise<boolean> {
-  try {
-    const resend = getResendClient();
-    if (!resend) {
-      console.warn(`[PASSWORD RESET] Email was not sent to ${toEmail} because Resend is not configured.`);
-      return false;
-    }
+export async function sendRegistrationOtpEmail(toEmail: string, name: string, otpCode: string): Promise<boolean> {
+  const res = await sendRegistrationOtpEmailDetailed(toEmail, name, otpCode);
+  return res.sent;
+}
 
-    const fromAddress = process.env.EMAIL_FROM || "Animandler <onboarding@resend.dev>";
-    const sendPromise = resend.emails.send({
-      from: fromAddress,
-      to: [toEmail],
-      subject: `Animandler Password Reset Code: ${otpCode}`,
-      html: `
+export async function sendOtpEmailDetailed(toEmail: string, otpCode: string): Promise<EmailDeliveryResult> {
+  const html = `
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #0d1117; color: #f0f6fc; border-radius: 12px; border: 1px solid #30363d;">
           <div style="text-align: center; margin-bottom: 20px;">
             <h1 style="color: #027A69; margin: 0; font-size: 28px;">🐾 Animandler</h1>
@@ -291,23 +340,18 @@ export async function sendOtpEmail(toEmail: string, otpCode: string): Promise<bo
           </div>
           <p style="font-size: 13px; color: #8b949e; text-align: center;">This code will expire in <strong>10 minutes</strong>. If you did not request this, you can safely ignore this email.</p>
         </div>
-      `,
-    });
+      `;
 
-    // 4-second timeout to prevent hanging when external email API is slow or rejects domain
-    const timeoutPromise = new Promise<{ data: null; error: any }>((resolve) =>
-      setTimeout(() => resolve({ data: null, error: { message: "Resend timeout" } }), 4000)
-    );
+  return sendTransactionalEmail({
+    toEmail,
+    subject: `Animandler Password Reset Code: ${otpCode}`,
+    html,
+    contextLabel: "PASSWORD RESET",
+    timeoutMs: 4000,
+  });
+}
 
-    const { error } = await Promise.race([sendPromise, timeoutPromise]);
-
-    if (error) {
-      console.warn("Resend sendOtpEmail notice:", error?.message || error);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.warn("sendOtpEmail exception:", err);
-    return false;
-  }
+export async function sendOtpEmail(toEmail: string, otpCode: string): Promise<boolean> {
+  const res = await sendOtpEmailDetailed(toEmail, otpCode);
+  return res.sent;
 }
