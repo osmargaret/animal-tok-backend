@@ -21,6 +21,7 @@ import { paymentsRouter } from "./routes/payments";
 import { adsRouter, soundsRouter } from "./routes/ads";
 import { searchRouter } from "./routes/search";
 import { verifyAuthToken } from "./middleware/auth";
+import { getEmailTransportSummary } from "./lib/email";
 
 dotenv.config();
 
@@ -174,6 +175,7 @@ async function startServer() {
   }
   server.listen(PORT, () => {
     console.log(`🚀 AnimalTok Server listening on port ${PORT}`);
+    console.log(`📧 Email transport: ${getEmailTransportSummary()}`);
   });
 }
 

@@ -3,7 +3,12 @@ import nodemailer from "nodemailer";
 
 export interface EmailDeliveryResult {
   sent: boolean;
-  reason?: "not_configured" | "domain_unverified" | "provider_error";
+  reason?:
+    | "not_configured"
+    | "domain_unverified"
+    | "smtp_auth_failed"
+    | "smtp_connection_blocked"
+    | "provider_error";
   detail?: string;
 }
 
@@ -20,16 +25,55 @@ function getResendClient(): Resend | null {
   }
 }
 
+function hasVerifiedCustomFrom(): string {
+  const from = (process.env.EMAIL_FROM || "").trim();
+  if (!from || /onboarding@resend\.dev/i.test(from)) return "";
+  return from;
+}
+
 function getSmtpConfig() {
   const user = (process.env.SMTP_USER || process.env.GMAIL_USER || "").trim();
-  const pass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || "").trim();
-  if (!user || !pass) return null;
-  const host = (process.env.SMTP_HOST || (process.env.GMAIL_USER || user.endsWith("@gmail.com") ? "smtp.gmail.com" : "")).trim();
+  const usingGmailAppPass = !process.env.SMTP_PASS && Boolean(process.env.GMAIL_APP_PASSWORD);
+  const rawPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || "").trim();
+  if (!user || !rawPass) return null;
+  const host = (
+    process.env.SMTP_HOST ||
+    (process.env.GMAIL_USER || user.toLowerCase().endsWith("@gmail.com") ? "smtp.gmail.com" : "")
+  ).trim();
   if (!host) return null;
+  const pass =
+    usingGmailAppPass || host === "smtp.gmail.com" ? rawPass.replace(/\s+/g, "") : rawPass;
   const port = Number(process.env.SMTP_PORT || (host === "smtp.gmail.com" ? 465 : 587));
   const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === "true" : port === 465;
-  const from = (process.env.EMAIL_FROM || process.env.SMTP_FROM || `Animandler <${user}>`).trim();
+  const customFrom = process.env.SMTP_FROM?.trim() || hasVerifiedCustomFrom();
+  const from = (customFrom || `Animandler <${user}>`).trim();
   return { host, port, secure, user, pass, from };
+}
+
+export function getEmailTransportSummary(): string {
+  const smtp = getSmtpConfig();
+  if (smtp) {
+    return `SMTP (${smtp.host}:${smtp.port}, secure=${smtp.secure}, user=${smtp.user})`;
+  }
+  if (getResendClient()) {
+    const customFrom = hasVerifiedCustomFrom();
+    return customFrom ? `Resend (${customFrom})` : "Resend (sandbox onboarding@resend.dev only)";
+  }
+  return "None configured";
+}
+
+function classifySmtpFailure(detail: string): EmailDeliveryResult["reason"] {
+  if (/535|Username and Password not accepted|Invalid login|EAUTH/i.test(detail)) {
+    return "smtp_auth_failed";
+  }
+  if (
+    /ETIMEDOUT|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|Connection timeout|Greeting never received|Unexpected socket close/i.test(
+      detail
+    )
+  ) {
+    return "smtp_connection_blocked";
+  }
+  return "provider_error";
 }
 
 async function sendTransactionalEmail(params: {
@@ -52,6 +96,7 @@ async function sendTransactionalEmail(params: {
         auth: { user: smtp.user, pass: smtp.pass },
         connectionTimeout: timeoutMs,
         greetingTimeout: timeoutMs,
+        socketTimeout: timeoutMs,
       });
       await transporter.sendMail({
         from: smtp.from,
@@ -62,9 +107,18 @@ async function sendTransactionalEmail(params: {
       return { sent: true };
     } catch (err: any) {
       const detail = err?.message || String(err);
-      console.warn(`[${contextLabel}] SMTP delivery failed:`, detail);
-      if (!getResendClient()) {
-        return { sent: false, reason: "provider_error", detail };
+      const reason = classifySmtpFailure(detail);
+      if (reason === "smtp_connection_blocked" && smtp.host === "smtp.gmail.com") {
+        console.warn(
+          `[${contextLabel}] Gmail SMTP connection blocked/timed out (${smtp.host}:${smtp.port}): ${detail}. Note: Render Free web services block outbound SMTP ports 25/465/587.`
+        );
+      } else {
+        console.warn(`[${contextLabel}] SMTP delivery failed (${reason}):`, detail);
+      }
+      // Only fall back to Resend if a real verified domain sender is configured;
+      // never mask SMTP errors behind Resend's sandbox onboarding@resend.dev limit.
+      if (!getResendClient() || !hasVerifiedCustomFrom()) {
+        return { sent: false, reason, detail };
       }
     }
   }

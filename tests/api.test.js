@@ -1051,6 +1051,90 @@ describe("AnimalTok Backend Security, DB, Payments & Promote API", () => {
       delete process.env.SMTP_USER;
       delete process.env.SMTP_PASS;
     }
+
+    // 3. GMAIL_USER + spaced GMAIL_APP_PASSWORD normalizes spaces, ignores sandbox EMAIL_FROM, and reports SMTP errors cleanly
+    let capturedTransportOpts = null;
+    let capturedMailMsg = null;
+    process.env.GMAIL_USER = "AppOwner@Gmail.com";
+    process.env.GMAIL_APP_PASSWORD = "abcd efgh ijkl mnop";
+    process.env.EMAIL_FROM = "Animandler <onboarding@resend.dev>";
+    process.env.RESEND_API_KEY = "re_test_sandbox_only";
+
+    try {
+      nodemailer.createTransport = (opts) => {
+        capturedTransportOpts = opts;
+        return {
+          sendMail: async (msg) => {
+            capturedMailMsg = msg;
+            return { messageId: "mock_gmail_1" };
+          },
+        };
+      };
+
+      const gmailOkRes = await fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Gmail Tester",
+          username: "gmailtester",
+          email: "gmail_recipient@example.com",
+          password: "Password1",
+        }),
+      });
+      assert.equal(gmailOkRes.status, 200);
+      assert.equal(capturedTransportOpts.host, "smtp.gmail.com");
+      assert.equal(capturedTransportOpts.port, 465);
+      assert.equal(capturedTransportOpts.secure, true);
+      assert.equal(capturedTransportOpts.auth.user, "AppOwner@Gmail.com");
+      assert.equal(capturedTransportOpts.auth.pass, "abcdefghijklmnop");
+      assert.equal(capturedMailMsg.from, "Animandler <AppOwner@Gmail.com>");
+
+      nodemailer.createTransport = () => ({
+        sendMail: async () => {
+          throw new Error("Invalid login: 535-5.7.8 Username and Password not accepted");
+        },
+      });
+      const authErrRes = await fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Bad Auth",
+          username: "badauthuser",
+          email: "bad_auth@example.com",
+          password: "Password1",
+        }),
+      });
+      assert.equal(authErrRes.status, 503);
+      const authErrJson = await authErrRes.json();
+      assert.equal(authErrJson.code, "smtp_auth_failed");
+      assert.equal(authErrJson.otp, undefined);
+
+      nodemailer.createTransport = () => ({
+        sendMail: async () => {
+          throw new Error("Connection timeout ETIMEDOUT");
+        },
+      });
+      const timeoutRes = await fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Blocked Smtp",
+          username: "blockedsmtp",
+          email: "blocked_smtp@example.com",
+          password: "Password1",
+        }),
+      });
+      assert.equal(timeoutRes.status, 503);
+      const timeoutJson = await timeoutRes.json();
+      assert.equal(timeoutJson.code, "smtp_connection_blocked");
+      assert.equal(timeoutJson.otp, undefined);
+    } finally {
+      nodemailer.createTransport = origCreateTransport;
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
+      delete process.env.EMAIL_FROM;
+      delete process.env.RESEND_API_KEY;
+    }
   });
 });
 

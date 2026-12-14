@@ -21,6 +21,16 @@ function emailUnavailableError(result: EmailDeliveryResult, kind: "verification"
       ? "Password reset email service is not configured yet. Configure a verified EMAIL_FROM domain or SMTP credentials on the server."
       : "Email verification service is not configured for external recipients yet. Verify a sender domain in Resend (EMAIL_FROM) or add SMTP credentials on the server.";
   }
+  if (result.reason === "smtp_auth_failed") {
+    return kind === "reset"
+      ? "Password reset email could not be sent because the server's SMTP credentials were rejected."
+      : "Verification email could not be sent because the server's SMTP credentials were rejected.";
+  }
+  if (result.reason === "smtp_connection_blocked") {
+    return kind === "reset"
+      ? "Password reset email could not be sent because outbound SMTP is unreachable from the server."
+      : "Verification email could not be sent because outbound SMTP is unreachable from the server.";
+  }
   return kind === "reset"
     ? "We could not email your reset code. Try again in a few minutes."
     : "We could not email your verification code. Try again in a few minutes.";
